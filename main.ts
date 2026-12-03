@@ -1,119 +1,61 @@
-// THE WORLD IN ONE DAY — news-image-20261203 entry (v3)
-// Zero-dependency Node program: hand-rolled PNG encoder, a supersampled
-// raster canvas, two code-defined proportional fonts (serif display +
-// sans), editorial-illustration scenes, a dot-grid world map, and a
-// one-page summary of Thursday 3 December 2026 drawn entirely in code.
-// Deterministic: no clock, no randomness — two runs are byte-identical.
-
+// THE WORLD IN ONE DAY — news-image-20261203 entry (v4)
+// Zero-dependency Node program: draws a 1024x1024 newspaper front page
+// summing up Thursday 3 December 2026, and writes it to /output/entry.png.
+// Everything is drawn from data baked into this file: no clock, no
+// randomness, no I/O besides the output file — two runs are byte-identical.
 import { deflateSync } from "node:zlib";
 import { writeFileSync, mkdirSync } from "node:fs";
 
-// ---------------------------------------------------------------- PNG out
-const CRC_TABLE: number[] = (() => {
-  const t: number[] = [];
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t.push(c >>> 0);
-  }
-  return t;
-})();
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-function chunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(body), 0);
-  return Buffer.concat([len, body, crc]);
-}
-function encodePNG(w: number, h: number, rgb: Uint8Array): Buffer {
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(w, 0);
-  ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // colour type RGB
-  const raw = Buffer.alloc(h * (1 + w * 3));
-  const prev = new Int16Array(w * 3);
-  for (let y = 0; y < h; y++) {
-    const rowOff = y * w * 3;
-    const cur = new Int16Array(w * 3);
-    for (let i = 0; i < w * 3; i++) cur[i] = rgb[rowOff + i];
-    // try all five filters, keep the one with the smallest signed-byte sum
-    let bestType = 0;
-    let bestScore = Infinity;
-    let best = new Uint8Array(w * 3);
-    for (let f = 0; f < 5; f++) {
-      const out = new Uint8Array(w * 3);
-      let score = 0;
-      for (let i = 0; i < w * 3; i++) {
-        const a = i >= 3 ? cur[i - 3] : 0;
-        const b = y > 0 ? prev[i] : 0;
-        const c = y > 0 && i >= 3 ? prev[i - 3] : 0;
-        let p = 0;
-        if (f === 1) p = a;
-        else if (f === 2) p = b;
-        else if (f === 3) p = (a + b) >> 1;
-        else if (f === 4) {
-          const pp = a + b - c;
-          const pa = Math.abs(pp - a), pb = Math.abs(pp - b), pc = Math.abs(pp - c);
-          p = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-        }
-        const v = (cur[i] - p) & 0xff;
-        out[i] = v;
-        score += v < 128 ? v : 256 - v;
-      }
-      if (score < bestScore) { bestScore = score; bestType = f; best = out; }
-    }
-    const o = y * (1 + w * 3);
-    raw[o] = bestType;
-    raw.set(best, o + 1);
-    prev.set(cur);
-  }
-  const idat = deflateSync(raw, { level: 9 });
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk("IHDR", ihdr),
-    chunk("IDAT", idat),
-    chunk("IEND", Buffer.alloc(0)),
-  ]);
-}
-
-// ---------------------------------------------------------------- canvas
-// Everything is drawn into a supersampled buffer (SS x) and box-downsampled,
-// so shapes and type come out anti-aliased. Coordinates in "page" units.
-const W = 1024, H = 1024, SS = 2;
-const BW = W * SS, BH = H * SS;
-const buf = new Float32Array(BW * BH * 3);
-
+// ---------------------------------------------------------------- palette
 type RGB = [number, number, number];
-const hex = (s: string): RGB => {
-  const n = parseInt(s.slice(1), 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-};
+const hex = (s: string): RGB => [
+  parseInt(s.slice(1, 3), 16),
+  parseInt(s.slice(3, 5), 16),
+  parseInt(s.slice(5, 7), 16),
+];
 const PAPER = hex("#F6F1E7");
 const INK = hex("#16191D");
-const INKD = hex("#1D242B");
 const CRIMSON = hex("#B5382A");
 const NAVY = hex("#234B73");
 const TEAL = hex("#2A6E66");
 const OCHRE = hex("#C48829");
-const SLATEP = hex("#5B5478");
-const MUTED = hex("#6E675C");
-const RULE = hex("#C9C0AC");
-const WHITE = hex("#FFFFFF");
+const PURPLE = hex("#5B5478");
+const WHITE: RGB = [255, 255, 255];
+const mix = (a: RGB, b: RGB, t: number): RGB => [
+  Math.round(a[0] + (b[0] - a[0]) * t),
+  Math.round(a[1] + (b[1] - a[1]) * t),
+  Math.round(a[2] + (b[2] - a[2]) * t),
+];
+const shade = (c: RGB, f: number): RGB => [
+  Math.min(255, Math.round(c[0] * f)),
+  Math.min(255, Math.round(c[1] * f)),
+  Math.min(255, Math.round(c[2] * f)),
+];
 
-function fillPaper() {
+// ---------------------------------------------------------------- canvas
+// The page is rasterised on a 4x supersampled buffer and box-downsampled,
+// so quarter-step font scales land on whole device pixels and stay crisp.
+// The downsampler is a plain average — no channel quantisation anywhere.
+const SS = 4;
+const W = 1024;
+const H = 1024;
+const BW = W * SS;
+const BH = H * SS;
+const buf = new Uint8ClampedArray(BW * BH * 3);
+function fillAll(c: RGB) {
   for (let i = 0; i < BW * BH; i++) {
-    buf[i * 3] = PAPER[0]; buf[i * 3 + 1] = PAPER[1]; buf[i * 3 + 2] = PAPER[2];
+    buf[i * 3] = c[0];
+    buf[i * 3 + 1] = c[1];
+    buf[i * 3 + 2] = c[2];
   }
 }
-// clip stack (device px)
-let clipX0 = 0, clipY0 = 0, clipX1 = BW, clipY1 = BH;
+fillAll(PAPER);
+
+// clip rectangle in device pixels
+let clipX0 = 0;
+let clipY0 = 0;
+let clipX1 = BW;
+let clipY1 = BH;
 const clipStack: number[][] = [];
 function pushClip(x: number, y: number, w: number, h: number) {
   clipStack.push([clipX0, clipY0, clipX1, clipY1]);
@@ -123,842 +65,1233 @@ function pushClip(x: number, y: number, w: number, h: number) {
   clipY1 = Math.min(clipY1, Math.round((y + h) * SS));
 }
 function popClip() {
-  const c = clipStack.pop()!;
-  clipX0 = c[0]; clipY0 = c[1]; clipX1 = c[2]; clipY1 = c[3];
+  const s = clipStack.pop();
+  if (s) [clipX0, clipY0, clipX1, clipY1] = s;
 }
-function blendPx(dx: number, dy: number, col: RGB, a: number) {
-  if (a <= 0 || dx < clipX0 || dx >= clipX1 || dy < clipY0 || dy >= clipY1) return;
+
+function setPx(dx: number, dy: number, c: RGB, a: number) {
+  if (dx < clipX0 || dx >= clipX1 || dy < clipY0 || dy >= clipY1) return;
+  if (dx < 0 || dy < 0 || dx >= BW || dy >= BH) return;
   const i = (dy * BW + dx) * 3;
-  buf[i] = buf[i] + (col[0] - buf[i]) * a;
-  buf[i + 1] = buf[i + 1] + (col[1] - buf[i + 1]) * a;
-  buf[i + 2] = buf[i + 2] + (col[2] - buf[i + 2]) * a;
-}
-// filled rect with fractional edges (page units)
-function rect(x: number, y: number, w: number, h: number, col: RGB, alpha = 1) {
-  const x0 = x * SS, y0 = y * SS, x1 = (x + w) * SS, y1 = (y + h) * SS;
-  const ix0 = Math.max(clipX0, Math.floor(x0)), iy0 = Math.max(clipY0, Math.floor(y0));
-  const ix1 = Math.min(clipX1, Math.ceil(x1)), iy1 = Math.min(clipY1, Math.ceil(y1));
-  for (let dy = iy0; dy < iy1; dy++) {
-    const cy = Math.min(dy + 1, y1) - Math.max(dy, y0);
-    if (cy <= 0) continue;
-    for (let dx = ix0; dx < ix1; dx++) {
-      const cx = Math.min(dx + 1, x1) - Math.max(dx, x0);
-      if (cx <= 0) continue;
-      blendPx(dx, dy, col, alpha * cx * cy);
-    }
+  if (a >= 1) {
+    buf[i] = c[0];
+    buf[i + 1] = c[1];
+    buf[i + 2] = c[2];
+  } else if (a > 0) {
+    buf[i] = Math.round(buf[i] + (c[0] - buf[i]) * a);
+    buf[i + 1] = Math.round(buf[i + 1] + (c[1] - buf[i + 1]) * a);
+    buf[i + 2] = Math.round(buf[i + 2] + (c[2] - buf[i + 2]) * a);
   }
 }
-// vertical 2-colour gradient over a rect
+
+// filled rect, page coordinates
+function rect(x: number, y: number, w: number, h: number, c: RGB, a = 1) {
+  const x0 = Math.round(x * SS);
+  const y0 = Math.round(y * SS);
+  const x1 = Math.round((x + w) * SS);
+  const y1 = Math.round((y + h) * SS);
+  for (let dy = y0; dy < y1; dy++)
+    for (let dx = x0; dx < x1; dx++) setPx(dx, dy, c, a);
+}
+// vertical 2-stop linear gradient
 function gradV(x: number, y: number, w: number, h: number, top: RGB, bot: RGB) {
-  const iy0 = Math.max(clipY0, Math.floor(y * SS)), iy1 = Math.min(clipY1, Math.ceil((y + h) * SS));
-  const ix0 = Math.max(clipX0, Math.floor(x * SS)), ix1 = Math.min(clipX1, Math.ceil((x + w) * SS));
-  for (let dy = iy0; dy < iy1; dy++) {
-    const t = (dy / SS - y) / h;
-    const c: RGB = [top[0] + (bot[0] - top[0]) * t, top[1] + (bot[1] - top[1]) * t, top[2] + (bot[2] - top[2]) * t];
-    for (let dx = ix0; dx < ix1; dx++) blendPx(dx, dy, c, 1);
+  const y0 = Math.round(y * SS);
+  const y1 = Math.round((y + h) * SS);
+  const x0 = Math.round(x * SS);
+  const x1 = Math.round((x + w) * SS);
+  for (let dy = y0; dy < y1; dy++) {
+    const t = y1 > y0 + 1 ? (dy - y0) / (y1 - y0 - 1) : 0;
+    const c = mix(top, bot, t);
+    for (let dx = x0; dx < x1; dx++) setPx(dx, dy, c, 1);
   }
 }
-function circle(cx: number, cy: number, r: number, col: RGB, alpha = 1) {
-  const ix0 = Math.max(clipX0, Math.floor((cx - r) * SS)), ix1 = Math.min(clipX1, Math.ceil((cx + r) * SS));
-  const iy0 = Math.max(clipY0, Math.floor((cy - r) * SS)), iy1 = Math.min(clipY1, Math.ceil((cy + r) * SS));
-  for (let dy = iy0; dy < iy1; dy++) {
-    for (let dx = ix0; dx < ix1; dx++) {
-      const ddx = (dx + 0.5) / SS - cx, ddy = (dy + 0.5) / SS - cy;
-      const d = Math.sqrt(ddx * ddx + ddy * ddy);
-      const cov = Math.max(0, Math.min(1, r - d + 0.5 / SS));
-      if (cov > 0) blendPx(dx, dy, col, alpha * cov);
+// horizontal 2-stop linear gradient
+function gradH(x: number, y: number, w: number, h: number, left: RGB, right: RGB) {
+  const y0 = Math.round(y * SS);
+  const y1 = Math.round((y + h) * SS);
+  const x0 = Math.round(x * SS);
+  const x1 = Math.round((x + w) * SS);
+  for (let dy = y0; dy < y1; dy++)
+    for (let dx = x0; dx < x1; dx++) {
+      const t = x1 > x0 + 1 ? (dx - x0) / (x1 - x0 - 1) : 0;
+      setPx(dx, dy, mix(left, right, t), 1);
     }
-  }
 }
-function ring(cx: number, cy: number, r: number, wdt: number, col: RGB, alpha = 1) {
-  const ix0 = Math.max(clipX0, Math.floor((cx - r - wdt) * SS)), ix1 = Math.min(clipX1, Math.ceil((cx + r + wdt) * SS));
-  const iy0 = Math.max(clipY0, Math.floor((cy - r - wdt) * SS)), iy1 = Math.min(clipY1, Math.ceil((cy + r + wdt) * SS));
-  for (let dy = iy0; dy < iy1; dy++) {
-    for (let dx = ix0; dx < ix1; dx++) {
-      const ddx = (dx + 0.5) / SS - cx, ddy = (dy + 0.5) / SS - cy;
-      const d = Math.abs(Math.sqrt(ddx * ddx + ddy * ddy) - r);
-      const cov = Math.max(0, Math.min(1, wdt / 2 - d + 0.5 / SS));
-      if (cov > 0) blendPx(dx, dy, col, alpha * cov);
+function circle(cx: number, cy: number, r: number, c: RGB, a = 1) {
+  const dcx = cx * SS;
+  const dcy = cy * SS;
+  const dr = r * SS;
+  const x0 = Math.floor(dcx - dr);
+  const x1 = Math.ceil(dcx + dr);
+  const y0 = Math.floor(dcy - dr);
+  const y1 = Math.ceil(dcy + dr);
+  for (let dy = y0; dy <= y1; dy++)
+    for (let dx = x0; dx <= x1; dx++) {
+      const ddx = dx - dcx;
+      const ddy = dy - dcy;
+      if (ddx * ddx + ddy * ddy <= dr * dr) setPx(dx, dy, c, a);
     }
-  }
 }
-// thick line segment with round caps, distance-based coverage
-function line(x0: number, y0: number, x1: number, y1: number, wdt: number, col: RGB, alpha = 1) {
-  const pad = wdt / 2 + 1;
-  const ix0 = Math.max(clipX0, Math.floor((Math.min(x0, x1) - pad) * SS)), ix1 = Math.min(clipX1, Math.ceil((Math.max(x0, x1) + pad) * SS));
-  const iy0 = Math.max(clipY0, Math.floor((Math.min(y0, y1) - pad) * SS)), iy1 = Math.min(clipY1, Math.ceil((Math.max(y0, y1) + pad) * SS));
-  const vx = x1 - x0, vy = y1 - y0;
-  const len2 = vx * vx + vy * vy || 1e-9;
-  for (let dy = iy0; dy < iy1; dy++) {
-    for (let dx = ix0; dx < ix1; dx++) {
-      const px = (dx + 0.5) / SS, py = (dy + 0.5) / SS;
-      let t = ((px - x0) * vx + (py - y0) * vy) / len2;
+function ring(cx: number, cy: number, r: number, wdt: number, c: RGB, a = 1) {
+  const dcx = cx * SS;
+  const dcy = cy * SS;
+  const dr = r * SS;
+  const dw = wdt * SS;
+  const x0 = Math.floor(dcx - dr - dw);
+  const x1 = Math.ceil(dcx + dr + dw);
+  const y0 = Math.floor(dcy - dr - dw);
+  const y1 = Math.ceil(dcy + dr + dw);
+  for (let dy = y0; dy <= y1; dy++)
+    for (let dx = x0; dx <= x1; dx++) {
+      const d = Math.sqrt((dx - dcx) ** 2 + (dy - dcy) ** 2);
+      if (Math.abs(d - dr) <= dw / 2) setPx(dx, dy, c, a);
+    }
+}
+// thick line segment
+function line(x1: number, y1: number, x2: number, y2: number, wdt: number, c: RGB, a = 1) {
+  const ax = x1 * SS;
+  const ay = y1 * SS;
+  const bx = x2 * SS;
+  const by = y2 * SS;
+  const hw = (wdt * SS) / 2;
+  const minx = Math.floor(Math.min(ax, bx) - hw - 1);
+  const maxx = Math.ceil(Math.max(ax, bx) + hw + 1);
+  const miny = Math.floor(Math.min(ay, by) - hw - 1);
+  const maxy = Math.ceil(Math.max(ay, by) + hw + 1);
+  const vx = bx - ax;
+  const vy = by - ay;
+  const len2 = vx * vx + vy * vy || 1;
+  for (let dy = miny; dy <= maxy; dy++)
+    for (let dx = minx; dx <= maxx; dx++) {
+      let t = ((dx - ax) * vx + (dy - ay) * vy) / len2;
       t = Math.max(0, Math.min(1, t));
-      const qx = x0 + vx * t - px, qy = y0 + vy * t - py;
-      const d = Math.sqrt(qx * qx + qy * qy);
-      const cov = Math.max(0, Math.min(1, wdt / 2 - d + 0.5 / SS));
-      if (cov > 0) blendPx(dx, dy, col, alpha * cov);
+      const px = ax + vx * t;
+      const py = ay + vy * t;
+      if ((dx - px) ** 2 + (dy - py) ** 2 <= hw * hw) setPx(dx, dy, c, a);
     }
-  }
 }
-// filled polygon (scanline at device res; SS sampling anti-aliases edges)
-function poly(pts: number[][], col: RGB, alpha = 1) {
-  let minY = Infinity, maxY = -Infinity, minX = Infinity, maxX = -Infinity;
-  for (const p of pts) { minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]); minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]); }
-  const iy0 = Math.max(clipY0, Math.floor(minY * SS)), iy1 = Math.min(clipY1, Math.ceil(maxY * SS));
-  const ix0 = Math.max(clipX0, Math.floor(minX * SS)), ix1 = Math.min(clipX1, Math.ceil(maxX * SS));
-  const n = pts.length;
-  for (let dy = iy0; dy < iy1; dy++) {
-    const py = (dy + 0.5) / SS;
+// filled polygon, points in page coordinates
+function poly(pts: number[][], c: RGB, a = 1) {
+  let miny = Infinity;
+  let maxy = -Infinity;
+  for (const p of pts) {
+    miny = Math.min(miny, p[1]);
+    maxy = Math.max(maxy, p[1]);
+  }
+  const y0 = Math.round(miny * SS);
+  const y1 = Math.round(maxy * SS);
+  const dpts = pts.map((p) => [p[0] * SS, p[1] * SS]);
+  for (let dy = y0; dy <= y1; dy++) {
     const xs: number[] = [];
-    for (let i = 0; i < n; i++) {
-      const a = pts[i], b = pts[(i + 1) % n];
-      if ((a[1] <= py && b[1] > py) || (b[1] <= py && a[1] > py)) {
-        xs.push(a[0] + ((py - a[1]) / (b[1] - a[1])) * (b[0] - a[0]));
-      }
+    for (let i = 0; i < dpts.length; i++) {
+      const [xa, ya] = dpts[i];
+      const [xb, yb] = dpts[(i + 1) % dpts.length];
+      if (ya === yb) continue;
+      const lo = Math.min(ya, yb);
+      const hi = Math.max(ya, yb);
+      if (dy >= lo && dy < hi) xs.push(xa + ((dy - ya) / (yb - ya)) * (xb - xa));
     }
     xs.sort((p, q) => p - q);
-    for (let dx = ix0; dx < ix1; dx++) {
-      const px = (dx + 0.5) / SS;
-      for (let i = 0; i + 1 < xs.length; i += 2) {
-        if (px >= xs[i] && px <= xs[i + 1]) { blendPx(dx, dy, col, alpha); break; }
-      }
-    }
+    for (let i = 0; i + 1 < xs.length; i += 2)
+      for (let dx = Math.round(xs[i]); dx <= Math.round(xs[i + 1]); dx++)
+        setPx(dx, dy, c, a);
   }
 }
-// star / explosion burst
-function star(cx: number, cy: number, r1: number, r2: number, n: number, col: RGB, alpha = 1) {
-  const pts: number[][] = [];
-  for (let i = 0; i < n * 2; i++) {
-    const a = (i / (n * 2)) * Math.PI * 2 - Math.PI / 2;
-    const r = i % 2 === 0 ? r1 : r2;
-    pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
-  }
-  poly(pts, col, alpha);
+// 4-point star / spark
+function star(cx: number, cy: number, r: number, c: RGB, a = 1) {
+  const k = 0.22;
+  poly(
+    [
+      [cx, cy - r],
+      [cx + r * k, cy - r * k],
+      [cx + r, cy],
+      [cx + r * k, cy + r * k],
+      [cx, cy + r],
+      [cx - r * k, cy + r * k],
+      [cx - r, cy],
+      [cx - r * k, cy - r * k],
+    ],
+    c,
+    a
+  );
 }
-function downsample(): Uint8Array {
-  const out = new Uint8Array(W * H * 3);
-  for (let y = 0; y < H; y++) {
+
+// ---------------------------------------------------------------- PNG out
+const crcTable: number[] = (() => {
+  const t: number[] = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t.push(c >>> 0);
+  }
+  return t;
+})();
+function crc32(data: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < data.length; i++)
+    c = crcTable[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function chunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(td), 0);
+  return Buffer.concat([len, td, crc]);
+}
+function downsampled(): Buffer {
+  // plain 2x2 box average — full precision, no quantisation step
+  const out = Buffer.alloc(W * H * 3);
+  for (let y = 0; y < H; y++)
     for (let x = 0; x < W; x++) {
-      let r = 0, g = 0, b = 0;
-      for (let sy = 0; sy < SS; sy++) {
-        for (let sx = 0; sx < SS; sx++) {
-          const i = ((y * SS + sy) * BW + x * SS + sx) * 3;
-          r += buf[i]; g += buf[i + 1]; b += buf[i + 2];
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let oy = 0; oy < SS; oy++)
+        for (let ox = 0; ox < SS; ox++) {
+          const i = ((y * SS + oy) * BW + (x * SS + ox)) * 3;
+          r += buf[i];
+          g += buf[i + 1];
+          b += buf[i + 2];
         }
-      }
-      const o = (y * W + x) * 3, n = SS * SS;
-      // quantise to 5-unit steps: keeps the anti-aliased look (52 levels per
-      // channel) but makes the flat paper, gradients and type compress far
-      // better in the PNG encoder.
-      const q = (v: number) => Math.min(255, Math.round(v / 5) * 5);
-      out[o] = q(r / n); out[o + 1] = q(g / n); out[o + 2] = q(b / n);
+      const n = SS * SS;
+      const o = (y * W + x) * 3;
+      out[o] = Math.round(r / n);
+      out[o + 1] = Math.round(g / n);
+      out[o + 2] = Math.round(b / n);
     }
-  }
   return out;
 }
-function savePNG(path: string) {
-  const png = encodePNG(W, H, downsample());
+function encodePNG(rgb: Buffer, w: number, h: number): Buffer {
+  const stride = w * 3;
+  const raw = Buffer.alloc((stride + 1) * h);
+  // per-row adaptive filter: try None/Sub/Up/Average/Paeth, keep the
+  // lowest sum of absolute signed filtered bytes
+  const prev = Buffer.alloc(stride);
+  for (let y = 0; y < h; y++) {
+    const row = rgb.subarray(y * stride, (y + 1) * stride);
+    let bestType = 0;
+    let best: Buffer | null = null;
+    let bestScore = Infinity;
+    for (let ft = 0; ft <= 4; ft++) {
+      const f = Buffer.alloc(stride);
+      let score = 0;
+      for (let i = 0; i < stride; i++) {
+        const a = i >= 3 ? row[i - 3] : 0;
+        const b = prev[i];
+        const cc = i >= 3 ? prev[i - 3] : 0;
+        let v = row[i];
+        if (ft === 1) v -= a;
+        else if (ft === 2) v -= b;
+        else if (ft === 3) v -= (a + b) >> 1;
+        else if (ft === 4) {
+          const p = a + b - cc;
+          const pa = Math.abs(p - a);
+          const pb = Math.abs(p - b);
+          const pc = Math.abs(p - cc);
+          v -= pa <= pb && pa <= pc ? a : pb <= pc ? b : cc;
+        }
+        v &= 0xff;
+        f[i] = v;
+        score += v < 128 ? v : 256 - v;
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        best = f;
+        bestType = ft;
+      }
+    }
+    raw[y * (stride + 1)] = bestType;
+    best!.copy(raw, y * (stride + 1) + 1);
+    row.copy(prev, 0);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // colour type RGB
+  const idat = deflateSync(raw, { level: 9 });
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", idat),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+function saveEntry() {
+  const png = encodePNG(downsampled(), W, H);
   mkdirSync("/output", { recursive: true });
-  writeFileSync(path, png);
+  writeFileSync("/output/entry.png", png);
   return png.length;
 }
 
 // ---------------------------------------------------------------- fonts
-// Two proportional fonts defined as bitmap glyph tables in code.
-// SERIF: 15-row grid, baseline = bottom of row 12, caps occupy rows 1-12,
-// x-height rows 5-12, descenders rows 13-14.
-// SANS: 12-row grid, baseline = bottom of row 9, caps rows 0-9,
-// x-height rows 3-9, descenders rows 10-11.
-interface Glyph { w: number; r: string[] }
-interface Font { gridH: number; baseLine: number; capRows: number; glyphs: Record<string, Glyph>; spaceW: number }
-const G = (w: number, ...r: string[]): Glyph => ({ w, r });
-
-const SERIF: Font = {
-  gridH: 15, baseLine: 13, capRows: 12, spaceW: 4,
-  glyphs: {
-    "A": G(11, "", ".....#.....", "....#.#....", "....#.#....", "...#...#...", "...#...#...", "..#.....#..", "..#######..", "..#.....#..", ".#.......#.", ".#.......#.", "#.........#", "#.........#"),
-    "B": G(10, "", "#######...", "##.....#..", "#......#..", "#......#..", "#######...", "#......#..", "#.......#.", "#.......#.", "#.......#.", "#......#..", "##.....#..", "#######..."),
-    "C": G(10, "", "..######..", ".#......#.", "#........#", "#.........", "#.........", "#.........", "#.........", "#.........", "#.........", "#........#", ".#......#.", "..######.."),
-    "D": G(11, "", "########...", "#.......##.", "#........#.", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#........#.", "#.......##.", "########..."),
-    "E": G(9, "", "#########", "#........", "#........", "#........", "#######..", "#........", "#........", "#........", "#........", "#........", "#........", "#########"),
-    "F": G(9, "", "#########", "#........", "#........", "#........", "#######..", "#........", "#........", "#........", "#........", "#........", "#........", "#........"),
-    "G": G(11, "", "..#######..", ".#.......#.", "#.........#", "#..........", "#..........", "#....#####.", "#.......##.", "#........#.", "#........#.", "#.......##.", ".#......#..", "..######..."),
-    "H": G(11, "", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "###########", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#"),
-    "I": G(5, "", "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"),
-    "J": G(8, "", "########", "......#.", "......#.", "......#.", "......#.", "......#.", "......#.", "......#.", "......#.", "#.....#.", "#.....#.", ".#####.."),
-    "K": G(10, "", "#.......#.", "#......#..", "#.....#...", "#....#....", "#...#.....", "####......", "#...#.....", "#....#....", "#.....#...", "#......#..", "#.......#.", "#........#"),
-    "L": G(9, "", "#........", "#........", "#........", "#........", "#........", "#........", "#........", "#........", "#........", "#........", "#........", "#########"),
-    "M": G(13, "", "#...........#", "##.........##", "#.#.......#.#", "#..#.....#..#", "#...#...#...#", "#....#.#....#", "#.....#.....#", "#...........#", "#...........#", "#...........#", "#...........#", "#...........#"),
-    "N": G(11, "", "#.........#", "##........#", "#.#.......#", "#..#......#", "#...#.....#", "#....#....#", "#.....#...#", "#......#..#", "#.......#.#", "#........##", "#.........#", "#.........#"),
-    "O": G(11, "", "..#######..", ".#.......#.", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", ".#.......#.", "..#######.."),
-    "P": G(10, "", "########..", "#.......#.", "#.......#.", "#.......#.", "#.......#.", "########..", "#.........", "#.........", "#.........", "#.........", "#.........", "#........."),
-    "Q": G(11, "", "..#######..", ".#.......#.", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", ".#......#..", "..#####..#.", "..........#"),
-    "R": G(10, "", "########..", "#.......#.", "#.......#.", "#.......#.", "########..", "#.....#...", "#......#..", "#.......#.", "#.......#.", "#........#", "#........#", "#........#"),
-    "S": G(9, "", "..######.", ".#......#", "#........", "#........", ".#######.", "........#", "........#", "........#", "#.......#", "#.......#", ".#......#", "..######."),
-    "T": G(10, "", "##########", "....##....", "....##....", "....##....", "....##....", "....##....", "....##....", "....##....", "....##....", "....##....", "....##....", "....##...."),
-    "U": G(11, "", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", "#.........#", ".#.......#.", "..#######.."),
-    "V": G(11, "", "#.........#", "#.........#", ".#.......#.", ".#.......#.", "..#.....#..", "..#.....#..", "...#...#...", "...#...#...", "....#.#....", "....#.#....", ".....#.....", ".....#....."),
-    "W": G(13, "", "#...........#", "#...........#", "#...........#", "#.....#.....#", "#.....#.....#", ".#....#....#.", ".#...#.#...#.", ".#...#.#...#.", "..#..#.#..#..", "..#.#...#.#..", "..#.#...#.#..", "...#.....#..."),
-    "X": G(10, "", "#........#", ".#......#.", "..#....#..", "...#..#...", "....##....", "....##....", "...#..#...", "..#....#..", "..#....#..", ".#......#.", "#........#", "#........#"),
-    "Y": G(11, "", "#.........#", ".#.......#.", "..#.....#..", "...#...#...", "....#.#....", ".....#.....", ".....#.....", ".....#.....", ".....#.....", ".....#.....", ".....#.....", ".....#....."),
-    "Z": G(10, "", "##########", "........#.", ".......#..", "......#...", ".....#....", "....#.....", "...#......", "..#.......", ".#........", "#.........", "#.........", "##########"),
-    "a": G(8, "", "", "", "", "", "..###...", ".#...#..", ".....#..", "..####..", ".#...#..", ".#...#..", ".#...##.", "..###.#."),
-    "b": G(8, "", "#.......", "#.......", "#.......", "#.......", "#.####..", "##....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "##....#.", "#.####.."),
-    "c": G(8, "", "", "", "", "", "..#####.", ".#......", "#.......", "#.......", "#.......", "#.......", ".#......", "..#####."),
-    "d": G(9, "", ".......##", ".......#.", ".......#.", ".......#.", "..####.#.", ".#....##.", "#.....##.", "#.....##.", "#.....##.", "#.....##.", ".#....##.", "..####.#."),
-    "e": G(8, "", "", "", "", "", ".#####..", "#.....#.", "########", "#.......", "#.......", "#.......", "#.......", ".#####.."),
-    "f": G(6, "", "...##.", "..#...", "..#...", "..#...", "######", "..#...", "..#...", "..#...", "..#...", "..#...", "..#...", "..#...", "..#..."),
-    "g": G(8, "", "", "", "", "", "..####..", ".#....#.", "#......#", "#......#", "#......#", ".#....#.", "..#####.", "......#.", "#.....#.", ".#####.."),
-    "h": G(8, "", "#.......", "#.......", "#.......", "#.......", "#.####..", "##....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#."),
-    "i": G(4, "", ".##.", ".##.", "", "", ".##.", ".##.", ".##.", ".##.", ".##.", ".##.", ".##.", ".##."),
-    "j": G(5, "", ".##..", ".##..", "", "", "..##.", "..##.", "..##.", "..##.", "..##.", "..##.", "..##.", "..##.", ".##..", ".#..."),
-    "k": G(8, "", "#.......", "#.......", "#.......", "#.......", "#....#..", "#...#...", "#..#....", "#.#.....", "#..#....", "#...#...", "#....#..", "#.....#."),
-    "l": G(4, "", "##..", ".#..", ".#..", ".#..", ".#..", ".#..", ".#..", ".#..", ".#..", ".#..", ".#..", "###."),
-    "m": G(12, "", "", "", "", "", "#.####.####.", "##...##...##", "#....#....#.", "#....#....#.", "#....#....#.", "#....#....#.", "#....#....#.", "#....#....#."),
-    "n": G(8, "", "", "", "", "", "#.####..", "##....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#."),
-    "o": G(8, "", "", "", "", "", ".######.", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", ".######."),
-    "p": G(8, "", "", "", "", "", "#.####..", "##....#.", "#.....#.", "#.....#.", "#.....#.", "##....#.", "#.####..", "#.......", "#.......", "#......."),
-    "q": G(8, "", "", "", "", "", ".####.#.", "#....##.", "#......#", "#......#", "#......#", "#......#", ".#.....#", "..####.#", "......#.", "......#."),
-    "r": G(6, "", "", "", "", "", "#.##..", "##.#..", "#.....", "#.....", "#.....", "#.....", "#.....", "#....."),
-    "s": G(7, "", "", "", "", "", ".#####.", "#......", "#......", ".#####.", "......#", "......#", "#.....#", ".#####."),
-    "t": G(6, "", "", "", "..#...", "..#...", "######", "..#...", "..#...", "..#...", "..#...", "..#...", "..#...", "..###."),
-    "u": G(8, "", "", "", "", "", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#....##.", ".####.#."),
-    "v": G(8, "", "", "", "", "", "#......#", "#......#", ".#....#.", ".#....#.", "..#..#..", "..#..#..", "...##...", "...##..."),
-    "w": G(11, "", "", "", "", "", "#.........#", "#.........#", "#....#....#", "#....#....#", ".#...#...#.", ".#..#.#..#.", ".#..#.#..#.", "..##...##.."),
-    "x": G(7, "", "", "", "", "", "#.....#", ".#...#.", "..#.#..", "...#...", "..#.#..", ".#...#.", "#.....#", "#.....#"),
-    "y": G(8, "", "", "", "", "", "#......#", ".#....#.", ".#....#.", "..#..#..", "...##...", "...#....", "...#....", "..#.....", "..#.....", ".#......"),
-    "z": G(7, "", "", "", "", "", "#######", ".....#.", "....#..", "....#..", "...#...", "..#....", ".#.....", "#######"),
-    "0": G(10, "", "..######..", ".#......#.", "#........#", "#........#", "#........#", "#........#", "#........#", "#........#", "#........#", "#........#", ".#......#.", "..######.."),
-    "1": G(6, "", "..##..", ".###..", "#.#...", "..#...", "..#...", "..#...", "..#...", "..#...", "..#...", "..#...", "..#...", ".####."),
-    "2": G(9, "", ".######..", "#......#.", "#.......#", ".......#.", "......#..", ".....#...", "....#....", "...#.....", "..#......", ".#.......", "#........", "#########"),
-    "3": G(9, "", ".######..", "#......#.", "........#", ".......#.", "..#####..", ".......#.", "........#", "........#", "#.......#", "#.......#", ".#.....#.", "..#####.."),
-    "4": G(10, "", "....#.....", "...##.....", "...#.#....", "..#..#....", "..#..#....", ".#....#...", "##########", "......#...", "......#...", "......#...", "......#...", "......#..."),
-    "5": G(9, "", "#########", "#........", "#........", "#........", "#######..", "........#", "........#", "........#", "#.......#", "#.......#", ".#.....#.", "..#####.."),
-    "6": G(10, "", "..#####...", ".#........", "#.........", "#.........", "#.#####...", "##.....##.", "#........#", "#........#", "#........#", "#........#", ".#......#.", "..######.."),
-    "7": G(9, "", "#########", "........#", ".......#.", ".......#.", "......#..", "......#..", ".....#...", ".....#...", "....#....", "....#....", "...#.....", "...#....."),
-    "8": G(10, "", "..######..", ".#......#.", "#........#", "#........#", ".#......#.", "..######..", ".#......#.", "#........#", "#........#", "#........#", ".#......#.", "..######.."),
-    "9": G(10, "", "..######..", ".#......#.", "#........#", "#........#", "#........#", "#........#", ".#......##", "..######.#", ".........#", "........#.", ".#.....#..", "..#####..."),
-    ".": G(3, "", "", "", "", "", "", "", "", "", "", "", "##.", "##."),
-    ",": G(3, "", "", "", "", "", "", "", "", "", "", "", "##.", "##.", ".#."),
-    "'": G(3, "", "##.", "##.", ".#.", "", "", "", "", "", "", "", "", "", ""),
-    '"': G(6, "", "##.##.", "##.##.", ".#..#.", "", "", "", "", "", "", "", "", "", ""),
-    ":": G(3, "", "", "", "", "", "", "##.", "##.", "", "", "", "##.", "##."),
-    ";": G(3, "", "", "", "", "", "", "##.", "##.", "", "", "", "##.", "##.", ".#."),
-    "!": G(3, "", "##.", "##.", "##.", "##.", "##.", "##.", "##.", "##.", "##.", "", "", "##.", "##."),
-    "?": G(8, "", ".#####..", "#.....#.", "#......#", "......#.", ".....#..", "....#...", "....#...", "....#...", "", "", "", "..##....", "..##...."),
-    "%": G(10, "", ".##.......", "#..#......", "#..#......", ".##..#....", "....#.....", "...#......", "..#...##..", ".#...#..#.", ".....#..#.", "......##..", "", "", ""),
-    "$": G(9, "....#....", "..#####..", ".#..#....", "#...#....", "#...#....", ".#######.", "....#..#.", "....#..#.", "....#..#.", "#...#..#.", "#...#.#..", ".###.#...", "..####...", "....#...."),
-    "€": G(9, "", "...####..", "..#......", ".#.......", "########.", ".#.......", "#######..", ".#.......", ".#.......", ".#.......", "..#......", "..#......", "...####.."),
-    "£": G(9, "", "...####..", "..#....#.", "..#......", "..#......", "########.", "..#......", "..#......", "..#......", "..#......", "..#......", ".#.......", "#########"),
-    "+": G(9, "", "", "", "", "....#....", "....#....", "#########", "....#....", "....#....", "", "", "", "", ""),
-    "-": G(7, "", "", "", "", "", "", "", "#######", "", "", "", "", "", ""),
-    "/": G(7, "", "......#", "......#", ".....#.", ".....#.", "....#..", "....#..", "...#...", "...#...", "..#....", "..#....", ".#.....", ".#.....", ""),
-    "(": G(6, "", "", "....#.", "...#..", "..#...", "..#...", ".#....", ".#....", ".#....", ".#....", "..#...", "..#...", "...#..", "....#.", ""),
-    ")": G(6, "", "", ".#....", "..#...", "...#..", "...#..", "....#.", "....#.", "....#.", "....#.", "...#..", "...#..", "..#...", ".#....", ""),
-    "&": G(10, "", "..#####...", ".#.....#..", ".#.....#..", "..#...#...", "...###....", "..####....", ".#..##.#..", "#....###..", "#.....##..", "#......#..", ".#....#.#.", "..#####..."),
-    "·": G(3, "", "", "", "", "", "", "", "##.", "##.", "", "", "", "", ""),
-    "—": G(12, "", "", "", "", "", "", "", "############", "", "", "", "", "", ""),
-    "°": G(5, "", ".###.", "#...#", "#...#", ".###.", "", "", "", "", "", "", "", "", ""),
-    "×": G(7, "", "", "", "", "", "#.....#", ".#...#.", "..#.#..", "...#...", "..#.#..", ".#...#.", "#.....#", ""),
-  },
-};
-
-// text engine ------------------------------------------------------------
-interface TextOpts { spacing?: number; bold?: boolean; alpha?: number }
-function glyphOf(f: Font, ch: string): Glyph {
-  return f.glyphs[ch] || f.glyphs["?"];
+// Two code-defined proportional bitmap fonts, MIXED CASE. Glyph rows are
+// strings of '#' (ink) and '.' (empty), joined by '/'. Short rows and
+// missing rows are padded with empty space by the parser.
+interface Font {
+  gridRows: number;
+  spaceW: number;
+  glyphs: Map<string, { w: number; bits: boolean[][] }>;
 }
-function textWidth(f: Font, text: string, capPx: number, spacing = 0): number {
-  const cell = capPx / f.capRows;
-  let w = 0;
-  for (const ch of text) {
-    if (ch === " ") { w += (f.spaceW + spacing) * cell; continue; }
-    w += (glyphOf(f, ch).w + spacing) * cell;
-  }
-  return w - (text.length ? spacing * cell : 0);
-}
-function drawText(f: Font, text: string, x: number, yBase: number, capPx: number, col: RGB, opts: TextOpts = {}): number {
-  const spacing = opts.spacing || 0;
-  const cell = capPx / f.capRows;
-  const yTop = yBase - f.baseLine * cell;
-  let cx = x;
-  const passes = opts.bold ? [0, cell * 0.42] : [0];
-  for (const ch of text) {
-    if (ch === " ") { cx += (f.spaceW + spacing) * cell; continue; }
-    const g = glyphOf(f, ch);
-    for (const off of passes) {
-      for (let r = 0; r < f.gridH; r++) {
-        const row = g.r[r];
-        if (!row) continue;
-        for (let c = 0; c < row.length; c++) {
-          if (row[c] === "#") {
-            rect(cx + off + c * cell, yTop + r * cell, cell * 1.04, cell * 1.04, col, opts.alpha ?? 1);
-          }
-        }
-      }
+function makeFont(data: Record<string, string>, gridRows: number, spaceW: number): Font {
+  const glyphs = new Map<string, { w: number; bits: boolean[][] }>();
+  for (const ch of Object.keys(data)) {
+    const rows = data[ch].split("/");
+    let w = 0;
+    for (const r of rows) w = Math.max(w, r.length);
+    const bits: boolean[][] = [];
+    for (let y = 0; y < gridRows; y++) {
+      const row: boolean[] = [];
+      const s = rows[y] || "";
+      for (let x = 0; x < w; x++) row.push(s[x] === "#");
+      bits.push(row);
     }
-    cx += (g.w + spacing) * cell;
+    glyphs.set(ch, { w, bits });
   }
-  return cx - (text.length ? spacing * cell : 0);
+  return { gridRows, spaceW, glyphs };
 }
-function drawTextC(f: Font, text: string, cx: number, yBase: number, capPx: number, col: RGB, opts: TextOpts = {}): number {
-  const w = textWidth(f, text, capPx, opts.spacing || 0);
-  return drawText(f, text, cx - w / 2, yBase, capPx, col, opts);
+
+// SERIF — 15-row grid: caps rows 1-11, x-height rows 5-11, descenders 12-14.
+// Bold stems (2 units) so it reads as a sturdy book serif, not hairlines.
+const SERIF = makeFont(
+  {
+    A: "/..#####../..##.##../..##.##../.##...##./.##...##./.#######./.##...##./.##...##./.##...##./.##...##./###...###///",
+    B: "/#######../##....##./##....##./##...##../#######../##....##./##....##./##....##./##....##./##....##./#######..///",
+    C: "/..######./.##....##/##......#/##......./##......./##......./##......./##......./##......#/.##....##/..######.///",
+    D: "/######.../##...###./##....##./##....##./##....##./##....##./##....##./##....##./##....##./##...###./######...///",
+    E: "/########/##....../##....../##....../#######./##....../##....../##....../##....../##....../########///",
+    F: "/########/##....../##....../##....../#######./##....../##....../##....../##....../##....../##......///",
+    G: "/..######./.##....##/##......#/##......./##......./##..#####/##....##./##....##./##....##./.##...##./..######.///",
+    H: "/##.....##/##.....##/##.....##/##.....##/#########/##.....##/##.....##/##.....##/##.....##/##.....##/##.....##///",
+    I: "/#####/.##../.##../.##../.##../.##../.##../.##../.##../.##../#####///",
+    J: "/#######/.....##/.....##/.....##/.....##/.....##/.....##/.....##/##...##/##...##/.#####.///",
+    K: "/##....##./##...##../##..##.../##.##..../####...../##.##..../##..##.../##...##../##...##../##....##./##....##.///",
+    L: "/##....../##....../##....../##....../##....../##....../##....../##....../##....../##....../########///",
+    M: "/##.......##/###.....###/####...####/##.##.##.##/##..###..##/##...#...##/##.......##/##.......##/##.......##/##.......##/##.......##///",
+    N: "/##....##./###...##./####..##./##.##.##./##..####./##...###./##....##./##....##./##....##./##....##./##....##.///",
+    O: "/..#####../.##...##./##.....##/##.....##/##.....##/##.....##/##.....##/##.....##/##.....##/.##...##./..#####..///",
+    P: "/#######../##....##./##....##./##....##./#######../##......./##......./##......./##......./##......./##.......///",
+    Q: "/..#####../.##...##./##.....##/##.....##/##.....##/##.....##/##.....##/##..##.##/##...####/.##...##./..######.///",
+    R: "/#######../##....##./##....##./##....##./#######../##..##.../##...##../##...##../##....##./##....##./##....##.///",
+    S: "/..######/.##....#/##....../##....../.######./......##/......##/......##/#....##./##...##./.######.///",
+    T: "/#########/....##.../....##.../....##.../....##.../....##.../....##.../....##.../....##.../....##.../....##...///",
+    U: "/##.....##/##.....##/##.....##/##.....##/##.....##/##.....##/##.....##/##.....##/##.....##/.##...##./..#####..///",
+    V: "/##.....##/##.....##/.##...##./.##...##./..##.##../..##.##../...###.../...###.../...##..../...##..../...##....///",
+    W: "/##.......##/##.......##/##.......##/##.......##/##...#...##/##..###..##/##..###..##/.##.###.##./.##.###.##./.###...###./..##...##..///",
+    X: "/##.....##/.##...##./..##.##../...###.../...###.../..##.##../..##.##../.##...##./.##...##./##.....##/##.....##///",
+    Y: "/##.....##/##.....##/.##...##./.##...##./..##.##../...###.../...##..../...##..../...##..../...##..../...##....///",
+    Z: "/########/......##/.....##./....##../...##.../..##..../..##..../.##...../.##...../##....../########///",
+    a: "/////..####./.##..##/.....##/.######/##...##/##...##/.######///",
+    b: "/##...../##...../##...../##...../##.###./##...##/##...##/##...##/##...##/##...##/##.###.///",
+    c: "/////.#####./##...##/##...../##...../##...../##...##/.#####.///",
+    d: "/.....##/.....##/.....##/.....##/.###.##/##...##/##...##/##...##/##...##/##...##/.###.##///",
+    e: "/////.#####./##...##/#######/##...../##...../##...##/.#####.///",
+    f: "/..###../.##..../.##..../.##..../.#####./.##..../.##..../.##..../.##..../.##..../.##....///",
+    g: "/////.###.##/##...##/##...##/##...##/##...##/.###.##/.....##/.....##/##..##./.####..",
+    h: "/##...../##...../##...../##...../##.###./##...##/##...##/##...##/##...##/##...##/##...##///",
+    i: "//.##/.##////##./##./##./##./##./##./##./##.///",
+    j: "//.##./.##.////..##/..##/..##/..##/..##/..##/..##/.##./##..",
+    k: "/##...../##...../##...../##...../##..##./##..##./##.##../####.../##.##../##..##./##..##.///",
+    l: "/##./##./##./##./##./##./##./##./##./##./###///",
+    m: "/////##.#######./##.##.##.##/##.##.##.##/##.##.##.##/##.##.##.##/##.##.##.##/##.##.##.##///",
+    n: "/////##.###./##...##/##...##/##...##/##...##/##...##/##...##///",
+    o: "/////.#####./##...##/##...##/##...##/##...##/##...##/.#####.///",
+    p: "/////##.###./##...##/##...##/##...##/##...##/##.###./##...../##...../##...../##.....",
+    q: "/////.###.##/##...##/##...##/##...##/##...##/.###.##/.....##/.....##/.....##/.....##",
+    r: "/////##.###/##.##./##..../##..../##..../##..../##....///",
+    s: "/////.#####/##..../##..../.#####/....##/....##/#####.///",
+    t: "//.##../.##../.##../#####/.##../.##../.##../.##../.##../.##../..###///",
+    u: "/////##...##/##...##/##...##/##...##/##...##/##...##/.######///",
+    v: "/////##...##/##...##/##...##/.##.##./.##.##./..###../...##..///",
+    w: "/////##.....##/##.....##/##.....##/##.###.##/##.###.##/.###.###./..#...#..///",
+    x: "/////##...##/.##.##./..###../..###../.##.##./.##.##./##...##///",
+    y: "/////##...##/##...##/##...##/.##.##./..###../...##../...##../...##../..##.../.##....",
+    z: "/////######/....##/...##./..##../..##../.##.../######///",
+    "0": "/.######./##....##/##....##/##....##/##....##/##....##/##....##/##....##/##....##/##....##/.######.///",
+    "1": "/..##../.###../####../..##../..##../..##../..##../..##../..##../..##../######///",
+    "2": "/.######./##....##/......##/.....##./....##../...##.../..##..../..##..../.##...../##....../########///",
+    "3": "/.######./##....##/......##/...####./......##/......##/......##/......##/##....##/##....##/.######.///",
+    "4": "/....##../....##../...###../...###../..#.##../..#.##../.##.##../########/....##../....##../....##..///",
+    "5": "/########/##....../##....../##....../#######./......##/......##/......##/......##/##....##/.######.///",
+    "6": "/...####./..##..../.##...../##....../##....../#######./##....##/##....##/##....##/##....##/.######.///",
+    "7": "/########/......##/......##/.....##./....##../....##../...##.../...##.../...##.../..##..../..##....///",
+    "8": "/.######./##....##/##....##/##....##/.######./##....##/##....##/##....##/##....##/##....##/.######.///",
+    "9": "/.######./##....##/##....##/##....##/##....##/.#######/......##/.....##./....##../...##.../..##....///",
+    ".": "//////////##./##.///",
+    ",": "//////////##./##./.#./##.//",
+    "'": "/##./##./.#.///////////",
+    '"': "/##.##./##.##./.#..#.///////////",
+    ":": "/////##./##.////##./##.///",
+    ";": "/////##./##.////##./##./.#./##.//",
+    "!": "/##./##./##./##./##./##./##./##.///##./##.///",
+    "?": "/.######./##....##/......##/.....##./....##../....##../....##..////...##.../...##...///",
+    "%": "/.##......./##.##....../##.##...##./.##.....#../.......#.../......#..##/.....#.#.#/....#..#.#/...#...###/.......###///",
+    $: "/...##.../..#####./.####..#/##.##.../##.##.../.######./...##.##/...##.##/...##.##/#..#####/##.###../.######./...##...//",
+    "€": "/..######/.##...../##....../#######./##....../#######./##....../##....../##....../.##...../..######///",
+    "£": "/...####./..##..##/..##..../..##..../.#######/..##..../..##..../..##..../..##..../.##...../########///",
+    "+": "////..##.../..##.../#######/#######/..##.../..##...//////",
+    "-": "///////######/######//////",
+    "—": "///////###########/###########//////",
+    "/": "/.....#/....##/....##/...##./...##./...##./..##../..##../..##../.##.../##....///",
+    "(": "/...##/..##./.##../.#.../.#.../.#.../.#.../.#.../.#.../.##../..##.///",
+    ")": "/##.../.##../..##./...#./...#./...#./...#./...#./...#./..##./.##..///",
+    "&": "/..####.../.##..##../..###..../.##....../.##.##.../.#####.../##....##./##....##./##....##./##..#.##./.###..###///",
+    "·": "///////##./##.//////",
+    "°": "/.###./##.##/##.##/##.##/.###.//////////",
+    "×": "/////##..##/.####./..##../.####./##..##//////",
+    "=": "/////#######/#######///#######/#######///",
+  },
+  15,
+  4
+);
+
+// SANS — 11-row grid: caps rows 0-7, x-height rows 2-7, descenders 8-10.
+// Clean uniform strokes; bold is done by the engine as a double strike.
+const SANS = makeFont(
+  {
+    A: ".####./##..##/##..##/######/##..##/##..##/##..##/##..##//",
+    B: "#####./##..##/##..##/#####./##..##/##..##/##..##/#####.//",
+    C: ".####./##..##/##..../##..../##..../##..../##..##/.####.//",
+    D: "####../##.##./##..##/##..##/##..##/##..##/##.##./####..//",
+    E: "#####/##.../##.../####./##.../##.../##.../#####//",
+    F: "#####/##.../##.../####./##.../##.../##.../##...//",
+    G: ".####./##..##/##..../##.###/##..##/##..##/##..##/.####.//",
+    H: "##..##/##..##/##..##/######/##..##/##..##/##..##/##..##//",
+    I: "###/.#./.#./.#./.#./.#./.#./###//",
+    J: "#####/...##/...##/...##/...##/...##/##.##/.###.//",
+    K: "##..##/##.##./####../###.../####../##.##./##.##./##..##//",
+    L: "##.../##.../##.../##.../##.../##.../##.../#####//",
+    M: "##...##/###.###/##.#.##/##.#.##/##...##/##...##/##...##/##...##//",
+    N: "##..##/###.##/##.###/##..##/##..##/##..##/##..##/##..##//",
+    O: ".####./##..##/##..##/##..##/##..##/##..##/##..##/.####.//",
+    P: "#####./##..##/##..##/#####./##..../##..../##..../##....//",
+    Q: ".####./##..##/##..##/##..##/##..##/##.#.#/##..##/.###.#//",
+    R: "#####./##..##/##..##/#####./##.##./##.##./##..##/##..##//",
+    S: ".####/##.../##.../.###./...##/...##/...##/####.//",
+    T: "######/..##../..##../..##../..##../..##../..##../..##..//",
+    U: "##..##/##..##/##..##/##..##/##..##/##..##/##..##/.####.//",
+    V: "##..##/##..##/##..##/##..##/.##.##/.##.##/..##../..##..//",
+    W: "##...##/##...##/##...##/##.#.##/##.#.##/##.#.##/###.###/.#...#.//",
+    X: "##..##/.####./..##../..##../..##../.####./##..##/##..##//",
+    Y: "##..##/##..##/.####./..##../..##../..##../..##../..##..//",
+    Z: "#####/...##/..##./..##./.##../.##../##.../#####//",
+    a: "//.###./....#/####./##..#/##..#/##..#/.####//",
+    b: "#..../#..../#.##./##..#/##..#/##..#/##..#/#.##.//",
+    c: "//.###./##..#/##.../##.../##.../##..#/.###.//",
+    d: "....#/....#/.##.#/##..#/##..#/##..#/##..#/.##.#//",
+    e: "//.###./##..#/#####/##.../##.../##..#/.###.//",
+    f: ".###/.#../####/.#../.#../.#../.#../.#..//",
+    g: "//.##.#/##..#/##..#/##..#/##..#/.####/....#/##..#/.###.",
+    h: "#..../#..../#.##./##..#/##..#/##..#/##..#/##..#//",
+    i: "##//##/##/##/##/##/##//",
+    j: ".##///..#/..#/..#/..#/..#/..#/.#./##.",
+    k: "#..../#..../#..##/#.##./###../#.##./#..##/#..##//",
+    l: "#./#./#./#./#./#./#./#.//",
+    m: "//##.##.##/##.##.##/##.##.##/##.##.##/##.##.##/##.##.##//",
+    n: "//#.##./##..#/##..#/##..#/##..#/##..#//",
+    o: "//.###./##..#/##..#/##..#/##..#/.###.//",
+    p: "//#.##./##..#/##..#/##..#/##..#/#.##./#..../#..../#....",
+    q: "//.##.#/##..#/##..#/##..#/##..#/.##.#/....#/....#/....#",
+    r: "//#.##/##../#..../#..../#..../#...//",
+    s: "//.###/##../.##./...#/##../.###.//",
+    t: ".#../.#../####/.#../.#../.#../.#../.##.//",
+    u: "//##..#/##..#/##..#/##..#/##..#/.##.#//",
+    v: "//##..#/##..#/##..#/##..#/.###./..#..//",
+    w: "//##...##/##...##/##.#.##/##.#.##/##.#.##/.#...#.//",
+    x: "//##.##/.###./..#../..#../.###./##.##//",
+    y: "//##..#/##..#/##..#/##..#/.####/....#/....#/..#../.##..",
+    z: "//####/...#/..#./.#../##../####//",
+    "0": ".###./##.##/##.##/##.##/##.##/##.##/##.##/.###.//",
+    "1": ".##./###./..#./..#./..#./..#./..#./.###//",
+    "2": ".###./##..#/....#/..##./..#../.#.../##.../#####//",
+    "3": ".###./##..#/....#/..##./....#/....#/##..#/.###.//",
+    "4": "...#./..##./..##./.#.#./#..#./#####/...#./...#.//",
+    "5": "#####/##.../##.../####./....#/....#/##..#/.###.//",
+    "6": "..##./.#.../##.../####./##..#/##..#/##..#/.###.//",
+    "7": "#####/....#/....#/..##./..#../..#../..#../..#..//",
+    "8": ".###./##..#/##..#/.###./##..#/##..#/##..#/.###.//",
+    "9": ".###./##..#/##..#/##..#/.####/....#/..##./.##..//",
+    ".": "//////##/##/",
+    ",": "//////##/##/.#/##",
+    "'": "##/##/#.//////",
+    '"': "##.##/##.##/#...#//////",
+    ":": "//##/##////##/##/",
+    ";": "//##/##////##/##/.#/##",
+    "!": "##/##/##/##/##//##/##/",
+    "?": ".###./##..#/....#/..##./..#../..#..//.##./",
+    "%": "###....../#.#....#./###...#../.....#.../....#..../....#.###/...#..#.#/..#...###//",
+    $: "..##../.#####/##.##./##.##./.#####/..##.#/..##.#/.#####/..##..//",
+    "€": ".####/##.../#####/##.../#####/##.../##.../.####//",
+    "£": "..###/.##../.##../#####/.##../.##../##.../#####//",
+    "+": "//..#../..#../#####/..#../..#..////",
+    "-": "////####/////",
+    "—": "////#########/////",
+    "/": "...#/..##/..##/..#./..#./.#../.#../#...//",
+    "(": "..##/.##./.#../#.../#.../#.../.##./..##//",
+    ")": "##../.##./..#./...#/..##/..##/.##./##..//",
+    "&": ".###../##.##./##.##./.###../.##.#./##..##/##..##/.###.#//",
+    "·": "////##/##////",
+    "°": ".##./#..#/#..#/.##./////",
+    "×": "///#..#/.##./.##./#..#////",
+    "=": "///#####/#####//#####/#####///",
+  },
+  11,
+  3
+);
+
+// ------------------------------------------------------------- text engine
+const SUBS: Record<string, string> = {
+  "’": "'",
+  "‘": "'",
+  "“": '"',
+  "”": '"',
+  "–": "-",
+  "−": "-",
+};
+function norm(text: string): string {
+  let out = "";
+  for (const ch of text) out += SUBS[ch] ?? ch;
+  return out;
 }
-function drawTextR(f: Font, text: string, xRight: number, yBase: number, capPx: number, col: RGB, opts: TextOpts = {}): number {
-  const w = textWidth(f, text, capPx, opts.spacing || 0);
-  return drawText(f, text, xRight - w, yBase, capPx, col, opts);
+interface DrawOpts {
+  bold?: boolean;
+  tracking?: number; // extra page px between glyphs
+  align?: "left" | "center" | "right";
+  width?: number; // box width for center/right alignment
 }
-// word-wrap into lines of at most maxW page units; returns lines
-function wrapText(f: Font, text: string, capPx: number, maxW: number, spacing = 0): string[] {
-  const words = text.split(" ");
+function glyphOf(font: Font, ch: string) {
+  return font.glyphs.get(ch) ?? font.glyphs.get("?");
+}
+function charAdvance(font: Font, ch: string, scale: number, tracking: number): number {
+  if (ch === " ") return font.spaceW * scale + tracking;
+  const g = glyphOf(font, ch);
+  return (g ? g.w + 1 : 4) * scale + tracking;
+}
+function textWidth(font: Font, text: string, scale: number, tracking = 0): number {
+  const t = norm(text);
+  let w = 0;
+  for (const ch of t) w += charAdvance(font, ch, scale, tracking);
+  return w > 0 ? w - tracking : 0;
+}
+function drawGlyph(font: Font, ch: string, x: number, y: number, scale: number, c: RGB, boldOff: number) {
+  const g = glyphOf(font, ch);
+  if (!g) return;
+  for (let gy = 0; gy < font.gridRows; gy++)
+    for (let gx = 0; gx < g.w; gx++)
+      if (g.bits[gy][gx]) {
+        rect(x + gx * scale, y + gy * scale, scale, scale, c);
+        if (boldOff > 0) rect(x + gx * scale + boldOff, y + gy * scale, scale, scale, c);
+      }
+}
+// draws one line; returns its width in page px. (x,y) = top-left of grid.
+function drawText(font: Font, x: number, y: number, text: string, scale: number, c: RGB, opts: DrawOpts = {}): number {
+  const t = norm(text);
+  const tracking = opts.tracking ?? 0;
+  const w = textWidth(font, t, scale, tracking);
+  let cx = x;
+  if (opts.align === "center" && opts.width !== undefined) cx = x + (opts.width - w) / 2;
+  if (opts.align === "right" && opts.width !== undefined) cx = x + opts.width - w;
+  const boldOff = opts.bold ? Math.max(0.25, scale * 0.25) : 0;
+  for (const ch of t) {
+    if (ch !== " ") drawGlyph(font, ch, cx, y, scale, c, boldOff);
+    cx += charAdvance(font, ch, scale, tracking);
+  }
+  return w;
+}
+function wrapText(font: Font, text: string, scale: number, maxW: number, tracking = 0): string[] {
+  const words = norm(text).split(" ");
   const lines: string[] = [];
   let cur = "";
-  for (const wd of words) {
-    const trial = cur ? cur + " " + wd : wd;
-    if (textWidth(f, trial, capPx, spacing) <= maxW || !cur) cur = trial;
-    else { lines.push(cur); cur = wd; }
+  for (const word of words) {
+    const trial = cur ? cur + " " + word : word;
+    if (textWidth(font, trial, scale, tracking) <= maxW || !cur) cur = trial;
+    else {
+      lines.push(cur);
+      cur = word;
+    }
   }
   if (cur) lines.push(cur);
   return lines;
 }
-
-const SANS: Font = {
-  gridH: 12, baseLine: 10, capRows: 10, spaceW: 3,
-  glyphs: {
-    "A": G(8, "...##...", "..#..#..", "..#..#..", ".#....#.", ".#....#.", ".######.", "#......#", "#......#", "#......#", "#......#"),
-    "B": G(8, "######..", "#.....#.", "#.....#.", "#.....#.", "######..", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "######.."),
-    "C": G(8, "..#####.", ".#.....#", "#.......", "#.......", "#.......", "#.......", "#.......", "#.......", ".#.....#", "..#####."),
-    "D": G(8, "#####...", "#....#..", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#.....#.", "#....#..", "#####..."),
-    "E": G(7, "#######", "#......", "#......", "#......", "#####..", "#......", "#......", "#......", "#......", "#######"),
-    "F": G(7, "#######", "#......", "#......", "#####..", "#......", "#......", "#......", "#......", "#......", "#......"),
-    "G": G(8, "..#####.", ".#.....#", "#.......", "#.......", "#...####", "#.....#.", "#.....#.", "#.....#.", ".#....#.", "..####.."),
-    "H": G(8, "#......#", "#......#", "#......#", "#......#", "########", "#......#", "#......#", "#......#", "#......#", "#......#"),
-    "I": G(3, "###", ".#.", ".#.", ".#.", ".#.", ".#.", ".#.", ".#.", ".#.", "###"),
-    "J": G(6, "######", ".....#", ".....#", ".....#", ".....#", ".....#", ".....#", ".....#", "#....#", ".####."),
-    "K": G(8, "#.....#.", "#....#..", "#...#...", "#..#....", "###.....", "#..#....", "#...#...", "#....#..", "#.....#.", "#......#"),
-    "L": G(7, "#......", "#......", "#......", "#......", "#......", "#......", "#......", "#......", "#......", "#######"),
-    "M": G(10, "#........#", "##......##", "#.#....#.#", "#..#..#..#", "#...##...#", "#........#", "#........#", "#........#", "#........#", "#........#"),
-    "N": G(8, "#......#", "##.....#", "#.#....#", "#..#...#", "#...#..#", "#....#.#", "#.....##", "#......#", "#......#", "#......#"),
-    "O": G(8, ".######.", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", ".######."),
-    "P": G(8, "######..", "#.....#.", "#.....#.", "#.....#.", "######..", "#.......", "#.......", "#.......", "#.......", "#......."),
-    "Q": G(8, ".######.", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", "#....#.#", "#.....##", ".#####.#"),
-    "R": G(8, "######..", "#.....#.", "#.....#.", "#.....#.", "######..", "#...#...", "#....#..", "#.....#.", "#.....#.", "#......#"),
-    "S": G(7, ".######", "#......", "#......", ".#####.", "......#", "......#", "......#", "#.....#", "#.....#", ".#####."),
-    "T": G(8, "########", "...##...", "...##...", "...##...", "...##...", "...##...", "...##...", "...##...", "...##...", "...##..."),
-    "U": G(8, "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#", ".######."),
-    "V": G(8, "#......#", "#......#", "#......#", ".#....#.", ".#....#.", "..#..#..", "..#..#..", "...##...", "...##...", "....#..."),
-    "W": G(10, "#........#", "#........#", "#........#", "#...##...#", "#...##...#", ".#..##..#.", ".#..##..#.", ".#.#..#.#.", ".##....##.", "..#....#.."),
-    "X": G(8, "#......#", ".#....#.", "..#..#..", "...##...", "...##...", "..#..#..", "..#..#..", ".#....#.", "#......#", "#......#"),
-    "Y": G(8, "#......#", ".#....#.", ".#....#.", "..#..#..", "...##...", "....#...", "....#...", "....#...", "....#...", "....#..."),
-    "Z": G(8, "########", "......#.", ".....#..", "....#...", "....#...", "...#....", "..#.....", ".#......", "#.......", "########"),
-    "a": G(6, "", "", "", ".####.", ".....#", ".#####", "#....#", "#....#", "#...##", ".####."),
-    "b": G(6, "#.....", "#.....", "#.....", "#.###.", "##...#", "#....#", "#....#", "#....#", "##...#", "#.###."),
-    "c": G(6, "", "", "", ".####.", "#....#", "#.....", "#.....", "#.....", "#....#", ".####."),
-    "d": G(6, ".....#", ".....#", ".....#", ".###.#", "#...##", "#....#", "#....#", "#....#", "#...##", ".###.#"),
-    "e": G(6, "", "", "", ".####.", "#....#", "######", "#.....", "#.....", "#....#", ".####."),
-    "f": G(4, "..##", ".#..", ".#..", "####", ".#..", ".#..", ".#..", ".#..", ".#..", ".#.."),
-    "g": G(6, "", "", "", ".####.", "#....#", "#....#", "#....#", "#....#", ".#####", ".....#", "#....#", ".####."),
-    "h": G(6, "#.....", "#.....", "#.....", "#.###.", "##...#", "#....#", "#....#", "#....#", "#....#", "#....#"),
-    "i": G(3, "##.", "##.", "", ".#.", ".#.", ".#.", ".#.", ".#.", ".#.", ".#."),
-    "j": G(4, ".##.", ".##.", "", "..#.", "..#.", "..#.", "..#.", "..#.", "..#.", "..#.", ".#..", "##.."),
-    "k": G(6, "#.....", "#.....", "#.....", "#.....", "#..#..", "#.#...", "##....", "#.#...", "#..#..", "#...#."),
-    "l": G(3, "#..", "#..", "#..", "#..", "#..", "#..", "#..", "#..", "#..", "##."),
-    "m": G(9, "", "", "", "#.###.###", "#.#.#.#.#", "#...#...#", "#...#...#", "#...#...#", "#...#...#", "#...#...#"),
-    "n": G(6, "", "", "", "#.###.", "##...#", "#....#", "#....#", "#....#", "#....#", "#....#"),
-    "o": G(6, "", "", "", ".####.", "#....#", "#....#", "#....#", "#....#", "#....#", ".####."),
-    "p": G(6, "", "", "", "#.###.", "##...#", "#....#", "#....#", "##...#", "#.###.", "#.....", "#.....", "#....."),
-    "q": G(6, "", "", "", ".###.#", "#...##", "#....#", "#....#", "#...##", ".###.#", ".....#", ".....#", ".....#"),
-    "r": G(5, "", "", "", "#.##.", "##...", "#....", "#....", "#....", "#....", "#...."),
-    "s": G(6, "", "", "", ".####.", "#.....", "#.....", ".####.", ".....#", ".....#", ".####."),
-    "t": G(4, "", "", ".#..", ".#..", "####", ".#..", ".#..", ".#..", ".#..", ".##."),
-    "u": G(6, "", "", "", "#....#", "#....#", "#....#", "#....#", "#....#", "#...##", ".###.#"),
-    "v": G(6, "", "", "", "#....#", "#....#", "#....#", "#....#", ".#..#.", ".#..#.", "..##.."),
-    "w": G(9, "", "", "", "#.......#", "#.......#", "#...#...#", "#...#...#", ".#..#..#.", ".#.#.#.#.", "..#...#.."),
-    "x": G(6, "", "", "", "#....#", ".#..#.", "..##..", "..##..", ".#..#.", "#....#", "#....#"),
-    "y": G(6, "", "", "", "#....#", "#....#", "#....#", ".#..#.", ".####.", ".....#", "....#.", "...#..", "..#..."),
-    "z": G(6, "", "", "", "######", "....#.", "...#..", "...#..", "..#...", ".#....", "######"),
-    "0": G(7, ".#####.", "#.....#", "#....##", "#...#.#", "#..#..#", "#.#...#", "##....#", "#.....#", "#.....#", ".#####."),
-    "1": G(5, "..#..", ".##..", "#.#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", ".###."),
-    "2": G(7, ".####..", "#....#.", "#.....#", "......#", ".....#.", "....#..", "...#...", "..#....", ".#.....", "#######"),
-    "3": G(7, ".####..", "#....#.", "......#", ".....#.", "..###..", ".....#.", "......#", "#.....#", "#....#.", ".####.."),
-    "4": G(7, "....#..", "...##..", "...#.#.", "..#..#.", ".#...#.", "#######", ".....#.", ".....#.", ".....#.", ".....#."),
-    "5": G(7, "#######", "#......", "#......", "######.", "......#", "......#", "......#", "#.....#", "#....#.", ".####.."),
-    "6": G(7, ".#####.", "#......", "#......", "#.####.", "##....#", "#.....#", "#.....#", "#.....#", "#....#.", ".####.."),
-    "7": G(7, "#######", "......#", "......#", ".....#.", ".....#.", "....#..", "....#..", "...#...", "...#...", "...#..."),
-    "8": G(7, ".#####.", "#.....#", "#.....#", "#.....#", ".#####.", "#.....#", "#.....#", "#.....#", "#.....#", ".#####."),
-    "9": G(7, ".####..", "#....#.", "#.....#", "#.....#", "#.....#", ".#####.", ".....#.", ".....#.", "#....#.", ".####.."),
-    ".": G(2, "", "", "", "", "", "", "", "", "##", "##"),
-    ",": G(3, "", "", "", "", "", "", "", "", "##.", "##.", ".#."),
-    "'": G(3, "##.", "##.", ".#.", "", "", "", "", "", "", ""),
-    '"': G(5, "##.##", "##.##", ".#..#", "", "", "", "", "", "", ""),
-    ":": G(2, "", "", "", "", "##", "##", "", "", "##", "##"),
-    ";": G(3, "", "", "", "", "##.", "##.", "", "", "##.", "##.", ".#."),
-    "!": G(2, "##", "##", "##", "##", "##", "##", "##", "", "##", "##"),
-    "?": G(6, ".####.", "#....#", ".....#", "....#.", "...#..", "...#..", "...#..", "", "..##..", "..##.."),
-    "%": G(9, ".##.....#", "#..#...#.", "#..#..#..", ".##..#...", "....#....", "...#..##.", "..#..#..#", ".#...#..#", "......##.", ""),
-    "$": G(6, "...#..", ".#####", "#..#..", "#..#..", ".#####", "...#.#", "...#.#", "#..#..", "#..#..", ".####."),
-    "€": G(6, ".#####", "#.....", "#####.", "#.....", "#####.", "#.....", "#.....", "#.....", "#.....", ".#####"),
-    "£": G(6, "..###.", ".#....", ".#....", "#####.", ".#....", ".#....", ".#....", ".#....", ".#....", "######"),
-    "+": G(7, "", "", "", "...#...", "...#...", "#######", "...#...", "...#...", "", ""),
-    "-": G(6, "", "", "", "", "", "######", "", "", "", ""),
-    "/": G(6, ".....#", ".....#", "....#.", "....#.", "...#..", "...#..", "..#...", "..#...", ".#....", ".#...."),
-    "(": G(5, "", "...#.", "..#..", ".#...", ".#...", "#....", "#....", "#....", ".#...", "..#..", "...#.", ".#..."),
-    ")": G(5, "", ".#...", "..#..", "...#.", "...#.", "....#", "....#", "....#", "...#.", "..#..", ".#...", "..#.."),
-    "&": G(7, ".###...", "#...#..", "#...#..", ".###...", ".#.....", ".####..", "#...##.", "#....#.", "#....#.", ".####.#"),
-    "·": G(2, "", "", "", "", "", "##", "##", "", "", ""),
-    "—": G(11, "", "", "", "", "", "###########", "", "", "", ""),
-    "°": G(4, ".##.", "#..#", "#..#", ".##.", "", "", "", "", "", ""),
-    "×": G(6, "", "", "", "#....#", ".#..#.", "..##..", "..##..", ".#..#.", "#....#", ""),
-  },
-};
-
-// ---------------------------------------------------------------- data
-const GREEN = hex("#5F7D4F");
-const BROWN = hex("#8A5A2B");
-const FAINT = hex("#B9AE97");
-const REGION_COLORS: Record<string, RGB> = {
-  "E. ASIA": CRIMSON, "MIDDLE EAST": OCHRE, "EUROPE": NAVY, "N. AMERICA": SLATEP,
-  "S. ASIA": TEAL, "S.E. ASIA": GREEN, "AFRICA": BROWN, "OCEANIA": hex("#7A8450"),
-  "S. AMERICA": hex("#946B54"), "WORLD": MUTED,
-};
-const CHIP_COLORS: Record<string, RGB> = { "CONFIRMED": TEAL, "REPORTED": OCHRE, "OFFICIAL": NAVY };
-interface Tile { n: number; region: string; kicker: string; head: string; detail: string; source: string; chip: string; scene: string; dayTag?: string }
-const TILES: Tile[] = [
-  { n: 1, region: "E. ASIA", kicker: "E. ASIA · CHINA — DIPLOMACY", head: "Kim ends his Beijing visit, heads home", detail: "First state visit since 1982 ends in talks and a banquet; Xi pledges closer ties.", source: "KCNA VIA REUTERS", chip: "REPORTED", scene: "train" },
-  { n: 2, region: "MIDDLE EAST", kicker: "MIDDLE EAST · LEBANON — WAR", head: "UN: Israel war crimes in Lebanon", detail: "UN rights report finds reasonable grounds; Hezbollah attacks on civilians also war crimes.", source: "UN", chip: "OFFICIAL", scene: "un" },
-  { n: 3, region: "EUROPE", kicker: "EUROPE · UKRAINE — WAR", head: "Kyiv hit again: 8 dead, embassies damaged", detail: "Drones hit the German embassy and opera area; a UK residence was hit the day before.", source: "REUTERS", chip: "CONFIRMED", scene: "kyiv" },
-  { n: 4, region: "MIDDLE EAST", kicker: "MIDDLE EAST · HORMUZ — ENERGY", head: "LNG tanker hit; oil near $96", detail: "UKMTO said a tanker was hit Wednesday; Guards said two more struck mines.", source: "UKMTO", chip: "REPORTED", scene: "hormuz", dayTag: "WED HITS" },
-  { n: 5, region: "N. AMERICA", kicker: "N. AMERICA · U.S. — LAW", head: "Epstein files bill goes to Trump's desk", detail: "Senate passes it unanimously; House voted 419-4.", source: "AP", chip: "CONFIRMED", scene: "epstein" },
-  { n: 6, region: "S. ASIA", kicker: "S. ASIA · INDIA — POLITICS", head: "India passes delimitation bills, 363-166", detail: "Parliament grows toward 850 seats; women's reservation advances.", source: "THE HINDU", chip: "CONFIRMED", scene: "india" },
-  { n: 7, region: "MIDDLE EAST", kicker: "MIDDLE EAST · IRAN — WAR", head: "Iran used Starlink in attacks on US forces", detail: "Tehran used SpaceX satellites in strikes — Washington Post.", source: "WASHINGTON POST", chip: "REPORTED", scene: "starlink" },
-  { n: 8, region: "EUROPE", kicker: "EUROPE · ESTONIA — BORDER", head: "Estonia shuts its Russia border indefinitely", detail: "All crossings shut over sabotage plots blamed on Moscow.", source: "AP", chip: "CONFIRMED", scene: "border" },
-  { n: 9, region: "AFRICA", kicker: "AFRICA · MAURITANIA — SEA", head: "Mauritania boat toll put at 224", detail: "A Senegal official tells the BBC 171 of 395 aboard survived.", source: "BBC", chip: "REPORTED", scene: "boat" },
-  { n: 10, region: "S.E. ASIA", kicker: "S.E. ASIA · MYANMAR — CRASH", head: "Myanmar bus crash kills at least 24", detail: "Students and staff among the dead.", source: "AP", chip: "CONFIRMED", scene: "bus" },
-  { n: 11, region: "N. AMERICA", kicker: "N. AMERICA · U.S. — WEATHER", head: "Storm threatens Southern California", detail: "Heavy rain and dangerous flooding feared.", source: "NWS", chip: "CONFIRMED", scene: "storm" },
-];
-interface Also { n: number; region: string; lead: string; fact: string; source: string; lon: number; lat: number }
-const ALSO: Also[] = [
-  { n: 12, region: "MIDDLE EAST", lead: "Gaza clinic strike", fact: "Two MSF staff killed; MSF condemns", source: "MSF", lon: 34, lat: 31 },
-  { n: 13, region: "MIDDLE EAST", lead: "West Bank churches", fact: "Settlers set fire to two churches", source: "AP", lon: 35, lat: 32 },
-  { n: 14, region: "EUROPE", lead: "Kharkiv strike", fact: "Bus station hit kills 6, wounds 12", source: "AP", lon: 36, lat: 50 },
-  { n: 15, region: "MIDDLE EAST", lead: "Shadow fleet", fact: "EU boards ship in Arabian Sea", source: "BBC", lon: 62, lat: 22 },
-  { n: 16, region: "MIDDLE EAST", lead: "Hormuz mines", fact: "MT Glasgow hit; 2 Indians safe", source: "ANI", lon: 56, lat: 26 },
-  { n: 17, region: "OCEANIA", lead: "Bougainville", fact: "PNG parliament rejects independence", source: "AP", lon: 155, lat: -6 },
-  { n: 18, region: "AFRICA", lead: "DR Congo cobalt", fact: "Exports halted, prices firm", source: "REUTERS", lon: 23, lat: -2 },
-  { n: 19, region: "WORLD", lead: "ISS harvest", fact: "NASA grows strawberries, melons", source: "NASA", lon: -150, lat: 0 },
-  { n: 20, region: "N. AMERICA", lead: "Dire-wolf pups", fact: "Baer, Ghost join pack of five", source: "COLOSSAL", lon: -99, lat: 31 },
-  { n: 21, region: "AFRICA", lead: "Jose Chameleone", fact: "Uganda mourns singer, dead at 47", source: "BBC", lon: 32, lat: 1 },
-  { n: 22, region: "S. ASIA", lead: "India-NZ Test", fact: "Series ends in a draw", source: "ESPN", lon: 175, lat: -41 },
-  { n: 23, region: "AFRICA", lead: "South Africa cricket", fact: "Beat Bangladesh by 6 wickets", source: "ESPN", lon: 25, lat: -29 },
-  { n: 24, region: "EUROPE", lead: "England T20I", fact: "Seal series 3-2 over Australia", source: "BBC", lon: 0, lat: 52 },
-  { n: 25, region: "S. ASIA", lead: "Indian women boxers", fact: "Four reach World Cup finals", source: "TOI", lon: 79, lat: 21 },
-  { n: 26, region: "S. ASIA", lead: "Rupee slide", fact: "Falls to near two-week low vs dollar", source: "REUTERS", lon: 73, lat: 19 },
-  { n: 27, region: "S. ASIA", lead: "RBI decision", fact: "Policy in focus amid inflation", source: "REUTERS", lon: 73, lat: 19 },
-  { n: 28, region: "WORLD", lead: "Gold watch", fact: "In focus ahead of US Fed meeting", source: "REUTERS", lon: -74, lat: 41 },
-  { n: 29, region: "EUROPE", lead: "UK Parliament", fact: "Bans smart glasses on its grounds", source: "BBC", lon: 0, lat: 51 },
-  { n: 30, region: "OCEANIA", lead: "Australia GDP", fact: "Slows to 1.9%, misses forecasts", source: "THE WEST", lon: 134, lat: -25 },
-  { n: 31, region: "N. AMERICA", lead: "Nidal Hasan", fact: "Judge halts firing-squad execution", source: "AP", lon: -97, lat: 30 },
-  { n: 32, region: "S. AMERICA", lead: "Falklands oil", fact: "Tribunal rejects Argentina bid", source: "REUTERS", lon: -59, lat: -52 },
-  { n: 33, region: "E. ASIA", lead: "Kim on China ties", fact: "The 'first strategic task'", source: "KCNA", lon: 116, lat: 40 },
-  { n: 34, region: "N. AMERICA", lead: "Rubio warning", fact: "Russia's war may spread", source: "AP", lon: -77, lat: 39 },
-  { n: 35, region: "EUROPE", lead: "NATO aid", fact: "Ukraine totals €67bn, Rutte says", source: "NATO", lon: 4, lat: 51 },
-  { n: 36, region: "MIDDLE EAST", lead: "Arrow-4 tests", fact: "Israel says missile defence passes", source: "ISRAEL", lon: 35, lat: 31 },
-  { n: 37, region: "EUROPE", lead: "Gazprom halt", fact: "Gas shipments to Europe stopped", source: "REUTERS", lon: 37, lat: 56 },
-  { n: 38, region: "N. AMERICA", lead: "FAA finding", fact: "Fault in US air chaos; seeks $10.1bn", source: "FAA", lon: -77, lat: 39 },
-  { n: 39, region: "EUROPE", lead: "Tusk accusation", fact: "Predecessors used Pegasus taps", source: "AP", lon: 21, lat: 52 },
-  { n: 40, region: "AFRICA", lead: "De Beers stake", fact: "African nations seek a share", source: "REUTERS", lon: 25, lat: -22 },
-  { n: 41, region: "EUROPE", lead: "Russia goal", fact: "Aims back by decade's end", source: "TASS", lon: 37, lat: 56 },
-  { n: 42, region: "S. ASIA", lead: "Punjab polls", fact: "AAP MLAs quit, join BJP", source: "TOI", lon: 76, lat: 31 },
-  { n: 43, region: "AFRICA", lead: "Cape Town bodies", fact: "122 found, police probe", source: "BBC", lon: 18, lat: -34 },
-  { n: 44, region: "N. AMERICA", lead: "Haiti hospital", fact: "Opens in triumph over gangs", source: "AP", lon: -72, lat: 19 },
-];
-const PINS: Record<number, [number, number]> = {
-  1: [116, 40], 2: [36, 34], 3: [30, 50], 4: [56, 26], 5: [-77, 39], 6: [77, 29],
-  7: [51, 36], 8: [25, 59], 9: [-17, 20], 10: [96, 17], 11: [-118, 34],
-};
-
-// ---------------------------------------------------------------- scenes
-function sceneFrame(x: number, y: number, w: number, h: number, fn: () => void) {
-  pushClip(x, y, w, h);
-  fn();
-  popClip();
-  rect(x, y, w, 1, RULE); rect(x, y + h - 1, w, 1, RULE); rect(x, y, 1, h, RULE); rect(x + w - 1, y, 1, h, RULE);
+// draws wrapped text, returns total height used
+function drawWrapped(
+  font: Font,
+  x: number,
+  y: number,
+  text: string,
+  scale: number,
+  c: RGB,
+  maxW: number,
+  pitch: number,
+  opts: DrawOpts = {}
+): number {
+  const lines = wrapText(font, text, scale, maxW, opts.tracking ?? 0);
+  lines.forEach((ln, i) => drawText(font, x, y + i * pitch, ln, scale, c, opts));
+  return lines.length * pitch;
 }
-function sceneTrain(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#C9D4DE"), hex("#EFE8D8"));
-    // distant hall, right, bleeding off the top-right
-    rect(x + w * 0.58, y + h * 0.30, w * 0.46, h * 0.44, hex("#93A0AB"));
-    poly([[x + w * 0.54, y + h * 0.30], [x + w * 0.81, y + h * 0.10], [x + w * 1.08, y + h * 0.30]], CRIMSON);
-    rect(x + w * 0.86, y + h * 0.02, 2.5, h * 0.16, INKD);
-    poly([[x + w * 0.865, y + h * 0.02], [x + w * 0.93, y + h * 0.055], [x + w * 0.865, y + h * 0.09]], CRIMSON);
-    for (let i = 0; i < 5; i++) rect(x + w * (0.63 + i * 0.075), y + h * 0.42, w * 0.038, h * 0.18, hex("#E8E2D0"));
-    // ground + tracks
-    rect(x, y + h * 0.74, w, h * 0.26, hex("#CFC4AC"));
-    line(x, y + h * 0.86, x + w, y + h * 0.86, 2.2, INKD, 0.75);
-    line(x, y + h * 0.94, x + w, y + h * 0.94, 2.2, INKD, 0.75);
-    // the armoured train, bleeding off the left edge
-    const ty = y + h * 0.52, th = h * 0.30;
-    rect(x - w * 0.06, ty, w * 0.62, th, hex("#1F4D46"));
-    rect(x - w * 0.06, ty, w * 0.62, th * 0.16, hex("#2A6E66"));
-    rect(x - w * 0.06, ty + th * 0.62, w * 0.62, 3, CRIMSON);
-    for (let i = 0; i < 6; i++) rect(x + w * (0.005 + i * 0.093), ty + th * 0.26, w * 0.058, th * 0.30, hex("#D9E4E2"));
-    circle(x + w * 0.10, ty + th + 3, 6, INKD); circle(x + w * 0.30, ty + th + 3, 6, INKD); circle(x + w * 0.48, ty + th + 3, 6, INKD);
-    // smoke
-    circle(x + w * 0.52, ty - 6, 9, WHITE, 0.35); circle(x + w * 0.58, ty - 12, 12, WHITE, 0.25);
+// shrink-to-fit single line: largest half-step scale <= start that fits
+function fitScale(font: Font, text: string, start: number, maxW: number, tracking = 0): number {
+  let s = start;
+  while (s > 0.5 && textWidth(font, text, s, tracking) > maxW) s -= 0.5;
+  return s;
+}
+
+// ------------------------------------------------------------- story data
+const REGION_COLORS: Record<string, RGB> = {
+  "E. ASIA": CRIMSON,
+  "MIDDLE EAST": hex("#9A6B1E"),
+  EUROPE: NAVY,
+  AFRICA: hex("#4E6B2A"),
+  "N. AMERICA": PURPLE,
+  "S. ASIA": hex("#96503A"),
+  "S.E. ASIA": TEAL,
+  OCEANIA: hex("#2E6E8E"),
+  "S. AMERICA": hex("#7A4E8F"),
+  WORLD: hex("#4A4A44"),
+};
+interface Story {
+  n: number;
+  region: string;
+  place: string;
+  topic: string;
+  head: string;
+  detail: string;
+  source: string;
+  chip: "CONFIRMED" | "REPORTED" | "OFFICIAL";
+  tag?: string;
+  scene: string;
+}
+const TILES: Story[] = [
+  { n: 1, region: "E. ASIA", place: "CHINA", topic: "DIPLOMACY", head: "Kim ends his Beijing visit, heads home", detail: "First state visit since 1982 ends in talks and a banquet; Xi pledges closer ties.", source: "KCNA via Reuters", chip: "REPORTED", scene: "beijing" },
+  { n: 2, region: "MIDDLE EAST", place: "LEBANON", topic: "WAR", head: "UN: Israel war crimes in Lebanon", detail: "UN rights report finds reasonable grounds; Hezbollah attacks on civilians also war crimes.", source: "UN", chip: "OFFICIAL", scene: "un" },
+  { n: 3, region: "EUROPE", place: "UKRAINE", topic: "WAR", head: "Kyiv hit again: 8 dead, embassies damaged", detail: "Drones hit the German embassy and opera area; a UK residence was hit the day before.", source: "Reuters", chip: "CONFIRMED", scene: "kyiv" },
+  { n: 4, region: "MIDDLE EAST", place: "HORMUZ", topic: "ENERGY", head: "LNG tanker hit; oil near $96", detail: "UKMTO: tanker hit Wed; 2 more struck mines.", source: "UKMTO", chip: "REPORTED", tag: "WED HITS", scene: "hormuz" },
+  { n: 5, region: "N. AMERICA", place: "U.S.", topic: "LAW", head: "Epstein files bill goes to Trump's desk", detail: "Senate passes it unanimously.", source: "AP", chip: "CONFIRMED", scene: "epstein" },
+  { n: 6, region: "S. ASIA", place: "INDIA", topic: "POLITICS", head: "India passes delimitation bills, 363-166", detail: "Women's quota advances.", source: "The Hindu", chip: "CONFIRMED", scene: "india" },
+  { n: 7, region: "MIDDLE EAST", place: "IRAN", topic: "WAR", head: "Iran used Starlink in attacks on US forces", detail: "Tehran used SpaceX satellites in strikes.", source: "Washington Post", chip: "REPORTED", scene: "iran" },
+  { n: 8, region: "EUROPE", place: "ESTONIA", topic: "BORDER", head: "Estonia shuts its Russia border indefinitely", detail: "Sabotage plots blamed on Moscow.", source: "AP", chip: "CONFIRMED", scene: "estonia" },
+  { n: 9, region: "AFRICA", place: "MAURITANIA", topic: "SEA", head: "Mauritania boat toll put at 224", detail: "Senegal official: 171 of 395 aboard survived.", source: "BBC", chip: "REPORTED", scene: "mauritania" },
+  { n: 10, region: "S.E. ASIA", place: "MYANMAR", topic: "CRASH", head: "Myanmar bus crash kills at least 24", detail: "Students and staff among the dead.", source: "AP", chip: "CONFIRMED", scene: "myanmar" },
+  { n: 11, region: "N. AMERICA", place: "U.S.", topic: "WEATHER", head: "Storm threatens Southern California", detail: "Heavy rain and dangerous flooding feared.", source: "NWS", chip: "CONFIRMED", scene: "california" },
+  { n: 12, region: "MIDDLE EAST", place: "GAZA", topic: "WAR", head: "Two MSF staff killed in Gaza clinic strike", detail: "Israeli strike hits clinic; MSF condemns.", source: "MSF", chip: "CONFIRMED", scene: "gaza" },
+  { n: 13, region: "MIDDLE EAST", place: "WEST BANK", topic: "VIOLENCE", head: "Settlers set fire to two West Bank churches", detail: "Extremist attack; condemnation follows.", source: "AP", chip: "REPORTED", scene: "westbank" },
+];
+// AND ALSO: [region, "Lead: fact — Source"] — kept to one tight line each
+const ALSO: [string, string][] = [
+  ["EUROPE", "Kharkiv: bus station hit, 6 dead — AP"],
+  ["MIDDLE EAST", "Shadow fleet: EU boards ship — BBC"],
+  ["MIDDLE EAST", "Hormuz: MT Glasgow hit, 2 safe — ANI"],
+  ["OCEANIA", "Bougainville: PNG rejects it — AP"],
+  ["AFRICA", "DR Congo: cobalt exports halt — Reuters"],
+  ["WORLD", "ISS: NASA grows strawberries — NASA"],
+  ["WORLD", "Dire-wolf pups join pack of 5 — Colossal"],
+  ["AFRICA", "Uganda: singer dies at 47 — BBC"],
+  ["S. ASIA", "India-NZ Test ends drawn — ESPN"],
+  ["AFRICA", "SA beat Bangladesh by 6 wkts — ESPN"],
+  ["EUROPE", "England seal T20I 3-2 — BBC"],
+  ["S. ASIA", "4 women boxers reach finals — TOI"],
+  ["S. ASIA", "Rupee near two-week low — Reuters"],
+  ["S. ASIA", "RBI policy decision in focus — Reuters"],
+  ["WORLD", "Gold in focus before Fed — Reuters"],
+  ["EUROPE", "MPs ban smart glasses — BBC"],
+  ["OCEANIA", "Australia GDP slows to 1.9% — The West"],
+  ["N. AMERICA", "Judge halts Hasan execution — AP"],
+  ["S. AMERICA", "Falklands oil bid rejected — Reuters"],
+  ["E. ASIA", "Kim: China ties 'first task' — KCNA"],
+  ["N. AMERICA", "Rubio: war may spread — AP"],
+  ["EUROPE", "NATO aid totals €67bn — NATO"],
+  ["MIDDLE EAST", "Arrow-4 tests pass — Israel"],
+  ["EUROPE", "Gazprom halts gas to EU — Reuters"],
+  ["N. AMERICA", "FAA seeks $10.1bn fix — FAA"],
+  ["EUROPE", "Tusk: rivals used Pegasus — AP"],
+  ["AFRICA", "Nations seek De Beers stake — Reuters"],
+  ["EUROPE", "Russia: back by decade's end — TASS"],
+  ["S. ASIA", "Punjab: AAP MLAs join BJP — TOI"],
+  ["AFRICA", "Cape Town: 122 bodies found — BBC"],
+  ["N. AMERICA", "Haiti opens hospital — AP"],
+];
+const DATECHECK: string[] = [
+  "Alaska 7.5 quake, tsunami warning — 29-30 Nov",
+  "Mexico 6.8 quake in Chiapas — 30 Nov",
+  "China space-weapon test — first reported 1 Dec",
+  "Kim arrives in Beijing by armoured train — 1 Dec",
+  "Buffett died Tue — 1 Dec",
+  "Caine died Tue — 1 Dec",
+  "Gukesh-Sindarov Game 7 played — 2 Dec",
+  "Gaia Data Release 4 unveiled — 2 Dec",
+];
+
+// ------------------------------------------------------------- tile parts
+const CHIP_COLORS: Record<string, RGB> = {
+  CONFIRMED: TEAL,
+  REPORTED: hex("#9A6B1E"),
+  OFFICIAL: NAVY,
+};
+function chipW(label: string): number {
+  return textWidth(SANS, label, 1, 0) + 10;
+}
+function drawChip(x: number, y: number, label: string, bg: RGB): number {
+  const w = chipW(label);
+  rect(x, y, w, 13, bg);
+  drawText(SANS, x + 5, y + 1.5, label, 1, WHITE, { bold: true });
+  return w;
+}
+// bottom row of a tile: SOURCE left, day-tag + verification chip right
+function sourceRow(x: number, y: number, w: number, s: Story) {
+  drawText(SANS, x, y + 1, "SOURCE: " + s.source.toUpperCase(), 1, INK, { bold: true });
+  let rx = x + w;
+  rx -= chipW(s.chip);
+  drawChip(rx, y, s.chip, CHIP_COLORS[s.chip]);
+  if (s.tag) {
+    rx -= chipW(s.tag) + 4;
+    drawChip(rx, y, s.tag, CRIMSON);
+  }
+}
+function kicker(x: number, y: number, s: Story, scale = 1.25) {
+  const rc = REGION_COLORS[s.region];
+  drawText(SANS, x, y, `${s.n} · ${s.region} · ${s.place} — ${s.topic}`, scale, rc, {
+    bold: true,
   });
+}
+
+// ------------------------------------------------------------- scenes
+// deterministic pseudo-random for star fields / windows
+const rnd = (n: number) => {
+  const v = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return v - Math.floor(v);
+};
+function sceneBeijing(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#C9DCEC"), hex("#F2E7CE"));
+  // great hall, right side, bleeding off the right edge
+  const hx = x + w * 0.52;
+  poly([[hx, y + h * 0.52], [hx + 26, y + h * 0.2], [x + w + 30, y + h * 0.2], [x + w + 30, y + h * 0.52]], CRIMSON);
+  rect(hx + 8, y + h * 0.52, w, h * 0.3, hex("#E0CDA0"));
+  for (let i = 0; i < 6; i++) rect(hx + 16 + i * 26, y + h * 0.56, 7, h * 0.24, hex("#C9B98F"));
+  rect(hx, y + h * 0.82, w, 4, shade(CRIMSON, 0.8));
+  // red carpet
+  poly([[hx + 30, y + h], [hx + 66, y + h * 0.8], [hx + 96, y + h * 0.8], [hx + 88, y + h]], CRIMSON);
+  // armoured train bleeding off the left edge
+  const ty = y + h - 30;
+  poly([[x - 20, ty + 6], [x + w * 0.34, ty + 6], [x + w * 0.42, ty + 16], [x + w * 0.42, ty + 30], [x - 20, ty + 30]], hex("#2E5E3A"));
+  rect(x - 20, ty + 12, w * 0.44, 4, OCHRE);
+  for (let i = 0; i < 5; i++) rect(x + 8 + i * 30, ty + 17, 16, 7, hex("#D8E6D2"));
+  circle(x + 26, ty + 31, 5, INK);
+  circle(x + 74, ty + 31, 5, INK);
+  circle(x + 122, ty + 31, 5, INK);
+  rect(x, y + h - 3, w, 3, shade(INK, 1.4));
 }
 function sceneUN(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#B9CBDD"), hex("#E9E4D4"));
-    rect(x + w * 0.16, y + h * 0.24, w * 0.68, h * 0.58, hex("#F2EEE2"));
-    rect(x + w * 0.16, y + h * 0.24, w * 0.68, 5, NAVY);
-    for (let r = 0; r < 3; r++) for (let c = 0; c < 7; c++)
-      rect(x + w * (0.21 + c * 0.088), y + h * (0.36 + r * 0.15), w * 0.052, h * 0.09, NAVY, 0.55);
-    // flag row in front
-    const cols = [CRIMSON, NAVY, TEAL, OCHRE, SLATEP];
-    for (let i = 0; i < 5; i++) {
-      const fx = x + w * (0.14 + i * 0.17);
-      line(fx, y + h * 0.56, fx, y + h * 0.94, 1.6, INKD);
-      poly([[fx, y + h * 0.56], [fx + w * 0.085, y + h * 0.60], [fx, y + h * 0.65]], cols[i]);
-    }
-    rect(x, y + h * 0.90, w, h * 0.10, INKD, 0.85);
+  gradV(x, y, w, h, hex("#CFE2EE"), hex("#EFF0E0"));
+  const bx = x + w * 0.3;
+  const bw = w * 0.52;
+  rect(bx, y + h * 0.3, bw, h * 0.62, hex("#F4F1E6"));
+  rect(bx - 4, y + h * 0.26, bw + 8, 5, NAVY);
+  for (let r = 0; r < 3; r++)
+    for (let c = 0; c < 7; c++)
+      rect(bx + 10 + c * (bw - 16) / 7, y + h * 0.38 + r * h * 0.17, 9, 7, NAVY, 0.75);
+  rect(bx, y + h * 0.92, bw, 3, shade(NAVY, 0.8));
+  // flags
+  const flags: RGB[] = [CRIMSON, NAVY, TEAL];
+  flags.forEach((fc, i) => {
+    const fx = x + 14 + i * 22;
+    line(fx, y + h, fx, y + h * 0.24, 1.6, INK);
+    poly([[fx, y + h * 0.24], [fx + 15, y + h * 0.3], [fx, y + h * 0.38]], fc);
   });
+  rect(x, y + h - 3, w, 3, shade(TEAL, 0.9));
 }
 function sceneKyiv(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#1E2735"), hex("#46536B"));
-    circle(x + w * 0.14, y + h * 0.18, 7, hex("#E8E4D2"));
-    // skyline silhouettes
-    const bw = [0.16, 0.11, 0.19, 0.13, 0.17, 0.12];
-    const bh = [0.52, 0.68, 0.44, 0.62, 0.50, 0.58];
-    let bx = x - 2;
-    for (let i = 0; i < bw.length; i++) {
-      const bwid = w * bw[i], bhe = h * bh[i];
-      rect(bx, y + h - bhe, bwid, bhe, INKD);
-      for (let r = 0; r < 4; r++) for (let c = 0; c < 2; c++)
-        if ((i * 7 + r * 3 + c * 5) % 3 !== 0) rect(bx + 4 + c * (bwid / 2), y + h - bhe + 5 + r * (bhe / 4.6), 3.4, 4.4, OCHRE, 0.9);
-      bx += bwid + 2;
-    }
-    star(x + w * 0.74, y + h * 0.26, 15, 5, 8, OCHRE);
-    star(x + w * 0.74, y + h * 0.26, 8, 3, 8, CRIMSON);
-    circle(x + w * 0.74, y + h * 0.26, 12, OCHRE, 0.30);
-  });
+  gradV(x, y, w, h, hex("#131C2E"), hex("#2C3852"));
+  circle(x + w - 30, y + 16, 8, hex("#E8E4CE"));
+  circle(x + w - 34, y + 13, 7, hex("#1B2740"));
+  // skyline
+  const base = y + h;
+  let bx = x - 6;
+  let i = 0;
+  while (bx < x + w) {
+    const bw = 22 + rnd(i * 3 + 1) * 26;
+    const bh = h * (0.34 + rnd(i * 5 + 2) * 0.34);
+    rect(bx, base - bh, bw, bh, hex("#0C1322"));
+    for (let wy = 0; wy < 4; wy++)
+      for (let wx = 0; wx < 3; wx++)
+        if (rnd(i * 31 + wy * 7 + wx * 13) > 0.55)
+          rect(bx + 4 + wx * 8, base - bh + 5 + wy * 10, 3.4, 4.6, OCHRE, 0.95);
+    bx += bw + 3;
+    i++;
+  }
+  // explosion + glow
+  const ex = x + w * 0.6;
+  const ey = y + h * 0.34;
+  circle(ex, ey, 20, OCHRE, 0.22);
+  circle(ex, ey, 12, CRIMSON, 0.35);
+  star(ex, ey, 11, OCHRE);
+  star(ex, ey, 5.5, hex("#FFE9B0"));
+  circle(x + w * 0.3, y + h * 0.2, 9, hex("#5A6478"), 0.3);
+  circle(x + w * 0.36, y + h * 0.15, 12, hex("#5A6478"), 0.22);
 }
-function sceneStarlink(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#131C2C"), hex("#2A3A55"));
-    for (let i = 0; i < 26; i++) {
-      const sx = x + ((i * 53) % 97) / 97 * w, sy = y + ((i * 29) % 89) / 89 * h;
-      circle(sx, sy, 0.9, WHITE, 0.75);
-    }
-    // constellation of satellites with link lines
-    const sats: [number, number][] = [[0.18, 0.62], [0.38, 0.34], [0.58, 0.55], [0.78, 0.28], [0.90, 0.60]];
-    for (let i = 0; i + 1 < sats.length; i++)
-      line(x + sats[i][0] * w, y + sats[i][1] * h, x + sats[i + 1][0] * w, y + sats[i + 1][1] * h, 0.8, TEAL, 0.65);
-    for (const s of sats) {
-      const sx = x + s[0] * w, sy = y + s[1] * h;
-      rect(sx - 3, sy - 2, 6, 4, hex("#D8DEE6"));
-      rect(sx - 10, sy - 1.4, 5, 2.8, NAVY); rect(sx + 5, sy - 1.4, 5, 2.8, NAVY);
-      circle(sx, sy + 7, 1.4, CRIMSON, 0.9);
-    }
-    poly([[x, y + h], [x + w * 0.3, y + h * 0.78], [x + w * 0.62, y + h],], INKD);
-    poly([[x + w * 0.55, y + h], [x + w * 0.85, y + h * 0.82], [x + w, y + h]], INKD);
-  });
+function sceneIran(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#0F1930"), hex("#26354F"));
+  for (let i = 0; i < 42; i++) {
+    const sx = x + rnd(i * 7 + 1) * w;
+    const sy = y + rnd(i * 13 + 5) * h * 0.8;
+    rect(sx, sy, 1.6, 1.6, WHITE, 0.5 + rnd(i) * 0.5);
+  }
+  const sats: [number, number][] = [
+    [x + w * 0.24, y + h * 0.3],
+    [x + w * 0.52, y + h * 0.52],
+    [x + w * 0.78, y + h * 0.26],
+  ];
+  // dashed links
+  for (let s = 0; s + 1 < sats.length; s++) {
+    const [ax, ay] = sats[s];
+    const [bx2, by2] = sats[s + 1];
+    for (let t = 0.08; t < 0.95; t += 0.11)
+      circle(ax + (bx2 - ax) * t, ay + (by2 - ay) * t, 1.1, hex("#9FC2E8"), 0.8);
+  }
+  for (const [sx, sy] of sats) {
+    rect(sx - 13, sy - 3.4, 9, 6.8, hex("#7FA8C9"));
+    rect(sx + 4, sy - 3.4, 9, 6.8, hex("#7FA8C9"));
+    rect(sx - 3.4, sy - 4.6, 6.8, 9.2, hex("#E8E4D8"));
+    rect(sx - 1, sy - 2, 2, 4, NAVY);
+  }
+  // ground silhouette
+  poly([[x, y + h], [x, y + h * 0.86], [x + w * 0.3, y + h * 0.8], [x + w * 0.62, y + h * 0.88], [x + w, y + h * 0.82], [x + w, y + h]], hex("#0A1220"));
 }
-function sceneBorder(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#C7D2DC"), hex("#E7DFC9"));
-    rect(x, y + h * 0.78, w, h * 0.22, hex("#A9A184"));
-    for (let i = 0; i < 9; i++) {
-      const fx = x + w * (0.04 + i * 0.115);
-      line(fx, y + h * 0.18, fx, y + h * 0.84, 2, INKD);
-    }
-    for (const fy of [0.30, 0.48, 0.66]) line(x, y + h * fy, x + w, y + h * fy, 0.9, INKD, 0.8);
-    // barrier arm across, red-white
-    const ay = y + h * 0.60;
-    for (let i = 0; i < 6; i++) {
-      const sx = x + w * (0.06 + i * 0.145), ex = x + w * (0.06 + (i + 1) * 0.145);
-      line(sx, ay - i * 1.1, ex, ay - (i + 1) * 1.1, 4.6, i % 2 ? WHITE : CRIMSON);
-    }
-    rect(x + w * 0.03, y + h * 0.52, w * 0.05, h * 0.34, INKD);
-  });
+function sceneEstonia(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#D8E4EC"), hex("#EFE9D6"));
+  rect(x, y + h * 0.74, w, h * 0.26, hex("#8B93A0"));
+  rect(x, y + h * 0.74, w, 2.4, hex("#6E7683"));
+  // fence
+  for (let fx = x + 8; fx < x + w; fx += 17) rect(fx, y + h * 0.2, 2.4, h * 0.56, INK);
+  line(x, y + h * 0.3, x + w, y + h * 0.3, 1.4, INK, 0.8);
+  line(x, y + h * 0.52, x + w, y + h * 0.52, 1.4, INK, 0.8);
+  for (let fx = x; fx < x + w; fx += 12) {
+    line(fx, y + h * 0.22, fx + 12, y + h * 0.74, 0.7, INK, 0.3);
+    line(fx, y + h * 0.74, fx + 12, y + h * 0.22, 0.7, INK, 0.3);
+  }
+  // barrier arm, red-white
+  const bx = x + w * 0.34;
+  rect(bx, y + h * 0.34, 7, h * 0.42, INK);
+  pushClip(x, y, w, h);
+  poly([[bx + 4, y + h * 0.36], [x + w + 10, y + h * 0.1], [x + w + 10, y + h * 0.22], [bx + 4, y + h * 0.48]], WHITE);
+  for (let i = 0; i < 5; i++) {
+    const sx = bx + 16 + i * ((w * 0.66) / 5);
+    poly([[sx, y + h * 0.335 - i * 1.35], [sx + 15, y + h * 0.325 - i * 1.35], [sx + 15, y + h * 0.445 - i * 1.35], [sx, y + h * 0.455 - i * 1.35]], CRIMSON);
+  }
+  popClip();
 }
-function sceneBoat(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#BFD2D8"), hex("#7FA3A8"));
-    rect(x, y + h * 0.52, w, h * 0.48, hex("#3E6B72"));
-    for (let i = 0; i < 5; i++) line(x + w * (0.05 + i * 0.2), y + h * (0.66 + (i % 2) * 0.12), x + w * (0.16 + i * 0.2), y + h * (0.66 + (i % 2) * 0.12), 1.4, WHITE, 0.5);
-    // overloaded boat hull, bleeding right
-    poly([[x + w * 0.10, y + h * 0.46], [x + w * 1.04, y + h * 0.46], [x + w * 0.92, y + h * 0.62], [x + w * 0.22, y + h * 0.62]], INKD);
-    rect(x + w * 0.30, y + h * 0.34, w * 0.30, h * 0.12, hex("#6B4A2F"));
-    for (let i = 0; i < 4; i++) circle(x + w * (0.36 + i * 0.09), y + h * 0.335, 3.2, INKD);
-    // life ring in the water
-    ring(x + w * 0.16, y + h * 0.78, 7.5, 3.6, WHITE);
-    ring(x + w * 0.16, y + h * 0.78, 7.5, 3.6, CRIMSON, 0.0);
-    for (const a of [0.4, 2.2, 3.9, 5.6]) {
-      const px = x + w * 0.16 + Math.cos(a) * 7.5, py = y + h * 0.78 + Math.sin(a) * 7.5;
-      circle(px, py, 2.2, CRIMSON);
-    }
-  });
+function sceneMauritania(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#BFD9E8"), hex("#E9E4CC"));
+  rect(x, y + h * 0.52, w, h * 0.48, hex("#3E6E8E"));
+  gradV(x, y + h * 0.52, w, h * 0.48, hex("#5E93B4"), hex("#33566E"));
+  circle(x + 26, y + 15, 9, OCHRE);
+  // boat
+  const bx = x + w * 0.3;
+  const by = y + h * 0.52;
+  poly([[bx, by], [bx + w * 0.44, by], [bx + w * 0.38, by + 13], [bx + 8, by + 13]], hex("#22303C"));
+  rect(bx + w * 0.14, by - 11, w * 0.17, 11, hex("#F0EBDA"));
+  rect(bx + w * 0.17, by - 8, 7, 5, NAVY);
+  line(bx + w * 0.36, by, bx + w * 0.36, by - 20, 1.6, INK);
+  // life ring
+  ring(x + w * 0.82, by + 8, 8.5, 3.6, WHITE);
+  ring(x + w * 0.82, by + 8, 8.5, 3.6, CRIMSON, 0);
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2 + 0.4;
+    rect(x + w * 0.82 + Math.cos(a) * 8.5 - 2.6, by + 8 + Math.sin(a) * 8.5 - 2.6, 5.2, 5.2, CRIMSON);
+  }
+  // waves
+  for (let i = 0; i < 7; i++)
+    line(x + 10 + rnd(i * 9 + 2) * (w - 30), y + h * 0.66 + rnd(i * 4 + 1) * h * 0.26, x + 24 + rnd(i * 9 + 2) * (w - 30), y + h * 0.66 + rnd(i * 4 + 1) * h * 0.26, 1.3, WHITE, 0.4);
 }
-function sceneBus(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#C2CFDA"), hex("#E9E2CE"));
-    poly([[x, y + h], [x + w * 0.34, y + h * 0.30], [x + w * 0.58, y + h]], SLATEP, 0.55);
-    poly([[x + w * 0.42, y + h], [x + w * 0.74, y + h * 0.22], [x + w, y + h]], SLATEP, 0.75);
-    poly([[x, y + h], [x + w * 0.55, y + h * 0.62], [x + w, y + h * 0.78], [x + w, y + h]], hex("#8E8875"));
-    // the bus on the mountain road
-    const bx = x + w * 0.30, by = y + h * 0.46, bw2 = w * 0.44, bh2 = h * 0.34;
-    rect(bx, by, bw2, bh2, CRIMSON);
-    rect(bx, by, bw2, bh2 * 0.14, hex("#8E2A20"));
-    for (let i = 0; i < 4; i++) rect(bx + 4 + i * (bw2 / 4.2), by + bh2 * 0.24, bw2 / 5.4, bh2 * 0.30, hex("#E9E4D2"));
-    circle(bx + bw2 * 0.22, by + bh2 + 1.5, 4.6, INKD); circle(bx + bw2 * 0.78, by + bh2 + 1.5, 4.6, INKD);
-  });
+function sceneMyanmar(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#D5E2EA"), hex("#EFE8D2"));
+  poly([[x - 10, y + h], [x + w * 0.3, y + h * 0.22], [x + w * 0.58, y + h], [x + w + 10, y + h], [x + w + 10, y + h * 0.5], [x + w * 0.78, y + h * 0.3], [x + w * 0.55, y + h * 0.55], [x + w * 0.3, y + h * 0.22]], hex("#8B93A8"));
+  poly([[x - 10, y + h], [x + w * 0.22, y + h * 0.48], [x + w * 0.5, y + h], [x - 10, y + h]], hex("#5E7A4A"));
+  poly([[x + w * 0.5, y + h], [x + w * 0.78, y + h * 0.5], [x + w + 10, y + h * 0.72], [x + w + 10, y + h], [x + w * 0.5, y + h]], hex("#6E8A58"));
+  // winding road
+  poly([[x + w * 0.34, y + h], [x + w * 0.52, y + h * 0.62], [x + w * 0.6, y + h * 0.62], [x + w * 0.5, y + h]], hex("#CFC6AC"));
+  // red bus
+  const bx = x + w * 0.4;
+  const by = y + h - 24;
+  rect(bx, by, 52, 17, CRIMSON);
+  rect(bx, by, 52, 4, shade(CRIMSON, 0.75));
+  for (let i = 0; i < 4; i++) rect(bx + 5 + i * 12, by + 6, 8, 5, hex("#DCEBF2"));
+  circle(bx + 11, by + 18, 4.6, INK);
+  circle(bx + 41, by + 18, 4.6, INK);
 }
-function sceneStorm(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#98A3AD"), hex("#C9C9BE"));
-    // rain clouds
-    for (const c of [[0.18, 0.16, 13], [0.38, 0.11, 16], [0.60, 0.15, 14], [0.82, 0.12, 15]] as const)
-      circle(x + w * c[0], y + h * c[1], c[2], hex("#5C6670"));
-    rect(x, y + h * 0.10, w, h * 0.10, hex("#5C6670"));
-    // rain
-    for (let i = 0; i < 22; i++) {
-      const rx = x + ((i * 41) % 93) / 93 * w, ry = y + h * (0.30 + ((i * 17) % 40) / 100);
-      line(rx, ry, rx - 3, ry + 8, 1.1, NAVY, 0.55);
-    }
-    // houses along the bottom
-    for (const hx of [0.04, 0.30, 0.56, 0.80]) {
-      const hw = w * 0.20, hh = h * 0.26, hy = y + h * 0.74;
-      rect(x + w * hx, hy, hw, hh, INKD);
-      poly([[x + w * hx - 2, hy], [x + w * hx + hw / 2, hy - h * 0.13], [x + w * hx + hw + 2, hy]], INKD);
-      rect(x + w * hx + hw * 0.36, hy + hh * 0.30, hw * 0.24, hh * 0.36, OCHRE, 0.95);
-    }
-    rect(x, y + h * 0.94, w, h * 0.06, NAVY, 0.45);
-  });
+function sceneCalifornia(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#98A3AC"), hex("#C9CDCB"));
+  // houses
+  const house = (hx: number, hw: number, hc: RGB) => {
+    const base = y + h * 0.94;
+    rect(hx, base - 17, hw, 17, hc);
+    poly([[hx - 3, base - 17], [hx + hw / 2, base - 28], [hx + hw + 3, base - 17]], shade(hc, 0.6));
+    rect(hx + hw * 0.4, base - 11, 6, 11, shade(hc, 0.55));
+    rect(hx + hw * 0.12, base - 13, 6, 6, OCHRE, 0.95);
+  };
+  house(x + w * 0.1, 44, hex("#E4DFD0"));
+  house(x + w * 0.44, 54, hex("#D8D2C0"));
+  house(x + w * 0.82 - 20, 40, hex("#E9E4D4"));
+  // storm clouds
+  for (const [cx, cy, r] of [[0.2, 0.2, 17], [0.42, 0.14, 21], [0.66, 0.18, 18], [0.86, 0.13, 15]] as [number, number, number][]) {
+    circle(x + w * cx, y + h * cy, r, hex("#4C565F"), 0.92);
+    circle(x + w * cx - r * 0.5, y + h * cy + 3, r * 0.7, hex("#5B666F"), 0.92);
+  }
+  // rain
+  for (let i = 0; i < 46; i++) {
+    const rx = x + rnd(i * 11 + 3) * w;
+    const ry = y + h * 0.3 + rnd(i * 17 + 8) * h * 0.5;
+    line(rx, ry, rx - 2.6, ry + 7, 1, hex("#EAF2F8"), 0.65);
+  }
+  rect(x, y + h - 4, w, 4, hex("#7E97A8"));
 }
-// data tiles -------------------------------------------------------------
-function dataHormuz(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#EFE9DA"), hex("#E2DCC8"));
-    // faint tanker silhouette along the bottom
-    poly([[x + w * 0.04, y + h * 0.80], [x + w * 0.96, y + h * 0.80], [x + w * 0.88, y + h * 0.94], [x + w * 0.12, y + h * 0.94]], INK, 0.14);
-    rect(x + w * 0.40, y + h * 0.68, w * 0.20, h * 0.12, INK, 0.14);
-    drawText(SERIF, "$96", x + w * 0.05, y + h * 0.60, 25, NAVY);
-    drawText(SANS, "BRENT CRUDE", x + w * 0.06, y + h * 0.84, 7.5, MUTED, { spacing: 1 });
-    // sparkline
-    const pts: [number, number][] = [[0.52, 0.66], [0.60, 0.60], [0.67, 0.63], [0.74, 0.50], [0.81, 0.53], [0.88, 0.38], [0.95, 0.30]];
-    for (let i = 0; i + 1 < pts.length; i++)
-      line(x + pts[i][0] * w, y + pts[i][1] * h, x + pts[i + 1][0] * w, y + pts[i + 1][1] * h, 2, OCHRE);
-    circle(x + pts[pts.length - 1][0] * w, y + pts[pts.length - 1][1] * h, 2.6, OCHRE);
-  });
+function sceneGaza(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#CFC7B2"), hex("#EAE0C6"));
+  // clinic building
+  const bx = x + w * 0.52;
+  rect(bx, y + h * 0.16, w * 0.42, h * 0.72, hex("#F2EEE0"));
+  rect(bx - 3, y + h * 0.12, w * 0.42 + 6, 5, shade(NAVY, 1.1));
+  for (let r = 0; r < 2; r++)
+    for (let c = 0; c < 3; c++) rect(bx + 8 + c * 20, y + h * 0.26 + r * h * 0.24, 10, 9, NAVY, 0.7);
+  // red cross sign
+  rect(bx + w * 0.16, y + h * 0.2, 13, 13, WHITE);
+  rect(bx + w * 0.16 + 5, y + h * 0.2 + 2, 3, 9, CRIMSON);
+  rect(bx + w * 0.16 + 2, y + h * 0.2 + 5, 9, 3, CRIMSON);
+  // ambulance
+  const ax = x + 6;
+  const ay = y + h - 25;
+  rect(ax, ay, 62, 18, WHITE);
+  rect(ax + 44, ay + 5, 14, 13, WHITE);
+  rect(ax, ay + 8, 62, 3.4, CRIMSON);
+  rect(ax + 47, ay + 7, 8, 6, hex("#BFD9E8"));
+  for (let i = 0; i < 3; i++) rect(ax + 6 + i * 13, ay + 3, 8, 5, hex("#BFD9E8"));
+  rect(ax + 24, ay + 12, 8, 8, WHITE);
+  rect(ax + 26.5, ay + 13, 3, 6, CRIMSON);
+  rect(ax + 25, ay + 14.5, 6, 3, CRIMSON);
+  circle(ax + 13, ay + 19, 4.6, INK);
+  circle(ax + 49, ay + 19, 4.6, INK);
+  rect(x, y + h - 3, w, 3, shade(INK, 1.3));
 }
-function dataEpstein(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#EFE9DA"), hex("#E4DECB"));
-    // faint capitol dome, right side
-    const dx = x + w * 0.70, dy = y + h * 0.92;
-    poly([[dx - 34, dy], [dx - 34, dy - 12], [dx + 34, dy - 12], [dx + 34, dy]], INK, 0.12);
-    poly([[dx - 26, dy - 12], [dx, dy - 34], [dx + 26, dy - 12]], INK, 0.12);
-    rect(dx - 2, dy - 44, 4, 10, INK, 0.12);
-    drawText(SERIF, "419-4", x + w * 0.05, y + h * 0.62, 25, CRIMSON);
-    drawText(SANS, "HOUSE VOTE ON THE FILES BILL", x + w * 0.06, y + h * 0.86, 7.5, MUTED, { spacing: 0.6 });
-  });
-}
-function dataIndia(x: number, y: number, w: number, h: number) {
-  sceneFrame(x, y, w, h, () => {
-    gradV(x, y, w, h, hex("#EFE9DA"), hex("#E4DECB"));
-    drawText(SERIF, "363-166", x + w * 0.05, y + h * 0.42, 21, INK);
-    // seat bars drawn to scale, each with its label above the bar
-    const bx = x + w * 0.05, bwMax = w * 0.86;
-    drawText(SANS, "FOR 363", bx, y + h * 0.60, 7, TEAL, { bold: true });
-    rect(bx, y + h * 0.63, bwMax, 5, TEAL);
-    rect(bx, y + h * 0.78, bwMax * (166 / 363), 5.5, CRIMSON);
-    drawText(SANS, "AGAINST 166", bx + bwMax * (166 / 363) + 8, y + h * 0.78 + 5.5, 7, CRIMSON, { bold: true });
-  });
+function sceneWestBank(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#182238"), hex("#2E3A55"));
+  circle(x + 24, y + 14, 6.5, hex("#E8E4CE"));
+  const cx = x + w * 0.52;
+  const base = y + h;
+  // church: nave + tower + dome
+  rect(cx - 34, base - 30, 68, 30, hex("#0D1524"));
+  rect(cx - 44, base - 38, 16, 38, hex("#0D1524"));
+  rect(cx - 48, base - 42, 24, 5, hex("#0D1524"));
+  circle(cx + 8, base - 34, 15, hex("#0D1524"));
+  rect(cx + 6.8, base - 58, 2.4, 10, OCHRE);
+  rect(cx + 3.4, base - 55, 9, 2.2, OCHRE);
+  rect(cx - 40, base - 32, 8, 11, OCHRE, 0.9);
+  rect(cx - 6, base - 22, 9, 13, OCHRE, 0.85);
+  rect(cx + 18, base - 20, 7, 10, OCHRE, 0.7);
+  // fire glow at the base
+  circle(cx - 26, base - 4, 13, CRIMSON, 0.3);
+  circle(cx - 26, base - 4, 8, OCHRE, 0.4);
+  star(cx - 26, base - 7, 6, OCHRE);
+  star(cx - 20, base - 4, 3.6, hex("#FFE9B0"));
+  circle(cx - 14, base - 12, 7, hex("#5A6478"), 0.3);
 }
 const SCENES: Record<string, (x: number, y: number, w: number, h: number) => void> = {
-  train: sceneTrain, un: sceneUN, kyiv: sceneKyiv, hormuz: dataHormuz, epstein: dataEpstein,
-  india: dataIndia, starlink: sceneStarlink, border: sceneBorder, boat: sceneBoat, bus: sceneBus, storm: sceneStorm,
+  beijing: sceneBeijing,
+  un: sceneUN,
+  kyiv: sceneKyiv,
+  iran: sceneIran,
+  estonia: sceneEstonia,
+  mauritania: sceneMauritania,
+  myanmar: sceneMyanmar,
+  california: sceneCalifornia,
+  gaza: sceneGaza,
+  westbank: sceneWestBank,
 };
 
-// ---------------------------------------------------------------- map
-const LAND: [number, number, number, number][] = [
-  [-100, 48, 40, 17], [-86, 39, 20, 10], [-96, 66, 27, 8], [-152, 65, 13, 6], [-102, 23, 11, 7],
-  [-85, 76, 22, 4], [-42, 73, 12, 6], [-77, 8, 7, 4],
-  [-62, -11, 12, 17], [-70, -29, 6, 13], [-58, 3, 11, 7], [-52, -34, 5, 6],
-  [16, 53, 17, 8], [19, 64, 11, 6], [-3, 43, 9, 5], [21, 42, 9, 5], [-2, 54, 3.5, 3.5], [28, 61, 8, 5],
-  [17, 4, 19, 19], [23, -18, 13, 12], [47, 7, 8, 6], [19, 24, 17, 7], [47, -19, 3, 6],
-  [45, 29, 15, 8], [62, 50, 26, 12], [97, 56, 38, 12], [106, 33, 17, 10], [78, 22, 9, 10],
-  [102, 15, 7, 8], [123, 37, 8, 6], [139, 38, 6, 5], [114, -2, 11, 5], [122, -3, 8, 4],
-  [134, -25, 14, 8], [147, -28, 7, 8], [172, -42, 5, 5], [167, -45, 4, 4], [-155, 19, 4, 3],
-  [55, 24, 6, 4], [68, 36, 9, 7], [90, 24, 6, 5], [45, 47, 11, 7], [35, 32, 5, 5],
+// ------------------------------------------------------------- world map
+// dot-grid landmass: continents are unions of lon/lat ellipse blobs,
+// sampled on a 78 x 35 grid — shapes stay honest to the pin coordinates.
+const LAND_BLOBS: [number, number, number, number][] = [
+  // [centre lon, centre lat, radius lon, radius lat]
+  [-100, 48, 38, 13], [-85, 37, 20, 8], [-152, 64, 13, 6], [-102, 23, 10, 6],
+  [-84, 15, 7, 3], [-42, 72, 10, 5],
+  [-60, -15, 11, 17], [-70, -30, 6, 12],
+  [15, 52, 16, 8], [15, 63, 11, 6], [-4, 40, 6, 4], [-2, 54, 3, 3.5],
+  [18, 5, 16, 13], [-8, 12, 10, 8], [24, -18, 10, 9], [47, 5, 5, 5], [47, -19, 2.5, 5],
+  [60, 50, 28, 11], [95, 48, 25, 10], [130, 55, 22, 9], [105, 32, 13, 8],
+  [78, 21, 6, 8], [45, 24, 8, 6], [102, 16, 5, 7], [127.5, 37, 2, 3], [138, 37, 3, 5],
+  [113, -1, 8, 2.5], [120, -2, 7, 2.5], [131, -4, 6, 3],
+  [134, -25, 11, 6.5], [172, -42, 2, 4],
 ];
 function isLand(lon: number, lat: number): boolean {
-  for (const b of LAND) {
-    const dx = (lon - b[0]) / b[2], dy = (lat - b[1]) / b[3];
+  for (const [cx, cy, rx, ry] of LAND_BLOBS) {
+    const dx = (lon - cx) / rx;
+    const dy = (lat - cy) / ry;
     if (dx * dx + dy * dy <= 1) return true;
   }
   return false;
 }
-function drawMap(x: number, y: number, w: number, h: number) {
-  rect(x, y, w, h, hex("#EFE9DA"));
-  const px = (lon: number) => x + ((lon + 180) / 360) * w;
-  const py = (lat: number) => y + ((78 - lat) / 140) * h;
-  const step = 4.6;
-  for (let gy = y + 3; gy < y + h - 2; gy += step) {
-    for (let gx = x + 3; gx < x + w - 2; gx += step) {
-      const lon = ((gx - x) / w) * 360 - 180, lat = 78 - ((gy - y) / h) * 140;
-      if (isLand(lon, lat)) circle(gx, gy, 1.25, FAINT);
-    }
-  }
-  // tiny dots for stories 12-44
-  for (const a of ALSO) circle(px(a.lon), py(a.lat), 1.7, REGION_COLORS[a.region], 0.8);
-  // numbered pins for tiles 1-11
-  for (const t of TILES) {
-    const p = PINS[t.n];
-    const cx = px(p[0]), cy = py(p[1]);
-    circle(cx, cy, 6.4, WHITE);
-    circle(cx, cy, 5.4, CRIMSON);
-    drawTextC(SANS, String(t.n), cx, cy + 2.6, 6.4, WHITE, { bold: true });
-  }
-  rect(x, y, w, 1, RULE); rect(x, y + h - 1, w, 1, RULE); rect(x, y, 1, h, RULE); rect(x + w - 1, y, 1, h, RULE);
+// numbered pins: [story, lon, lat, badge dx, badge dy] (badge offset in px)
+const PINS: [number, number, number, number, number][] = [
+  [1, 116.4, 39.9, 0, -2],
+  [2, 35.9, 33.9, -11, -11],
+  [3, 30.5, 50.4, 0, -4],
+  [4, 56.3, 27.2, 9, 9],
+  [5, -77.0, 38.9, 0, -2],
+  [6, 77.2, 28.6, 6, 4],
+  [7, 51.4, 35.7, 1, -11],
+  [8, 24.7, 59.4, 0, -4],
+  [9, -16.0, 20.0, -4, 4],
+  [10, 96.2, 21.9, 4, 2],
+  [11, -117.2, 34.0, 0, -2],
+  [12, 34.3, 31.3, -12, 10],
+  [13, 35.2, 31.9, 12, 3],
+];
+// tiny dots for stories 14-44: [lon, lat]
+const ALSO_DOTS: [number, number][] = [
+  [36.2, 49.9], [62, 24], [58, 26], [155, -6], [23, -3], [-30, 32], [150, -20],
+  [32.5, 1.4], [79, 21], [28, -26], [-0.1, 51.5], [72.8, 19], [72.8, 19.1],
+  [8.5, 47.4], [-0.2, 51.5], [149, -35], [-99, 31], [-58, -51.7], [116, 40.2],
+  [-77.2, 38.9], [4.3, 50.8], [34.8, 32], [37.6, 55.8], [-77.1, 39], [21, 52.2],
+  [24.7, -22.3], [37.8, 55.7], [75.8, 30.7], [18.4, -33.9], [-72.3, 18.5], [44, 33],
+];
+
+// ------------------------------------------------------------- data tiles
+// Hormuz band: tanker silhouette + labelled Brent sparkline + big $96
+function vizHormuz(x: number, y: number, w: number, h: number) {
+  gradV(x, y, w, h, hex("#DCE9F0"), hex("#B9CFDE"));
+  rect(x, y + h - 9, w, 9, hex("#33566E"));
+  // tanker
+  poly([[x + 2, y + h - 16], [x + 52, y + h - 16], [x + 47, y + h - 8], [x + 7, y + h - 8]], hex("#22303C"));
+  rect(x + 10, y + h - 21, 26, 5, hex("#5A7186"));
+  rect(x + 40, y + h - 24, 6, 8, hex("#22303C"));
+  // sparkline
+  const sx = x + 62;
+  const pts: [number, number][] = [[0, 24], [12, 20], [24, 22], [36, 14], [48, 9], [58, 5]];
+  drawText(SANS, sx, y + 1, "BRENT", 1, INK, { bold: true });
+  for (let i = 0; i + 1 < pts.length; i++)
+    line(sx + pts[i][0], y + 8 + pts[i][1] * 0.62, sx + pts[i + 1][0], y + 8 + pts[i + 1][1] * 0.62, 1.7, CRIMSON);
+  circle(sx + 58, y + 8 + 5 * 0.62, 2.4, CRIMSON);
+  drawText(SERIF, x + w - 52, y + 4, "$96", 2, CRIMSON);
+}
+// Epstein left column: capitol dome + 419-4 HOUSE + SENATE: UNANIMOUS
+function vizEpstein(x: number, y: number, w: number, h: number) {
+  const cx = x + 30;
+  // dome
+  poly([[cx - 20, y + 26], [cx - 14, y + 12], [cx - 4, y + 5], [cx, y + 1], [cx + 4, y + 5], [cx + 14, y + 12], [cx + 20, y + 26]], NAVY);
+  rect(cx - 24, y + 26, 48, 3, NAVY);
+  rect(cx - 21, y + 29, 42, 12, NAVY);
+  for (let i = 0; i < 4; i++) rect(cx - 16 + i * 10, y + 31, 3.4, 8, PAPER);
+  rect(cx - 26, y + 41, 52, 2.6, NAVY);
+  drawText(SERIF, x + 2, y + 46, "419-4", 1.5, NAVY);
+  drawText(SANS, x + 4, y + 70, "HOUSE", 1, INK, { bold: true });
+  drawText(SANS, x + 4, y + 81, "SENATE:", 1, TEAL, { bold: true });
+  drawText(SANS, x + 4, y + 92, "UNANIMOUS", 1, TEAL, { bold: true });
+}
+// India band: 850 SEATS block + to-scale FOR / AGAINST bars
+function vizIndia(x: number, y: number, w: number, h: number) {
+  drawText(SERIF, x + 2, y + 0, "850", 1.75, NAVY);
+  drawText(SANS, x + 4, y + 27, "SEATS", 1, INK, { bold: true });
+  const bx = x + 58;
+  const barX = bx + 80;
+  const maxBar = x + w - 2 - barX;
+  drawText(SANS, bx, y + 2, "FOR 363", 1, INK, { bold: true });
+  rect(barX, y + 2, maxBar * (363 / 363), 8, TEAL);
+  drawText(SANS, bx, y + 15, "AGAINST 166", 1, INK, { bold: true });
+  rect(barX, y + 15, maxBar * (166 / 363), 8, CRIMSON);
+  drawText(SANS, bx, y + 28, "DELIMITATION VOTE", 1, hex("#4A4A44"), { bold: true });
 }
 
-// ---------------------------------------------------------------- compose
-const MX = 28, CW = 968;
-function hline(x: number, y: number, w: number, hgt: number, col: RGB) { rect(x, y, w, hgt, col); }
-function chip(x: number, yTop: number, label: string): number {
-  const w = textWidth(SANS, label, 7, 0.5) + 10;
-  rect(x, yTop, w, 12.5, CHIP_COLORS[label]);
-  drawTextC(SANS, label, x + w / 2, yTop + 9, 7, WHITE, { bold: true, spacing: 0.5 });
-  return w;
+// ------------------------------------------------------------- tiles
+function heroTile(x: number, y: number, w: number, h: number, s: Story, headScale: number) {
+  const rc = REGION_COLORS[s.region];
+  rect(x, y, w, 3, rc);
+  pushClip(x, y + 3, w, 73);
+  SCENES[s.scene](x, y + 3, w, 73);
+  popClip();
+  rect(x, y + 3, w, 1, INK);
+  rect(x, y + 75, w, 1, INK);
+  kicker(x + 1, y + 81, s);
+  const headPitch = headScale * 13;
+  const headLines = wrapText(SERIF, s.head, headScale, w - 4);
+  headLines.forEach((ln, i) => drawText(SERIF, x + 1, y + 96 + i * headPitch, ln, headScale, INK));
+  const dy = y + 96 + headLines.length * headPitch + 3;
+  drawWrapped(SANS, x + 1, dy, s.detail, 1.25, INK, w - 4, 12);
+  sourceRow(x + 1, y + h - 15, w - 2, s);
 }
-function dayTag(x: number, yTop: number, label: string): number {
-  const w = textWidth(SANS, label, 7, 0.5) + 10;
-  rect(x, yTop, w, 1, CRIMSON); rect(x, yTop + 11.5, w, 1, CRIMSON); rect(x, yTop, 1, 12.5, CRIMSON); rect(x + w - 1, yTop, 1, 12.5, CRIMSON);
-  drawTextC(SANS, label, x + w / 2, yTop + 9, 7, CRIMSON, { bold: true, spacing: 0.5 });
-  return w;
+function compactTile(x: number, y: number, w: number, h: number, s: Story) {
+  const rc = REGION_COLORS[s.region];
+  rect(x, y, w, 3, rc);
+  let textTop = y + 30;
+  if (s.scene === "hormuz") {
+    pushClip(x + 4, y + 6, w - 8, 38);
+    vizHormuz(x + 4, y + 6, w - 8, 38);
+    popClip();
+    textTop = y + 48;
+  } else if (s.scene === "india") {
+    vizIndia(x + 4, y + 6, w - 8, 36);
+    textTop = y + 46;
+  } else if (s.scene === "epstein") {
+    vizEpstein(x, y + 4, 64, h - 20);
+    // text runs in the right column
+    const tx = x + 68;
+    const tw = w - 72;
+    const headLines = wrapText(SERIF, s.head, 1.25, tw);
+    headLines.forEach((ln, i) => drawText(SERIF, tx, y + 6 + i * 15, ln, 1.25, INK));
+    const dy = y + 6 + headLines.length * 15 + 3;
+    drawWrapped(SANS, tx, dy, s.detail, 1, INK, tw, 10.5);
+    sourceRow(x + 1, y + h - 15, w - 2, s);
+    return;
+  } else {
+    pushClip(x + 4, y + 6, w - 8, 21);
+    SCENES[s.scene](x + 4, y + 6, w - 8, 21);
+    popClip();
+  }
+  const headLines = wrapText(SERIF, s.head, 1.25, w - 8);
+  headLines.forEach((ln, i) => drawText(SERIF, x + 4, textTop + i * 15.5, ln, 1.25, INK));
+  const dy = textTop + headLines.length * 15.5 + 2;
+  const dScale = s.scene === "india" ? 1 : 1.25;
+  const dPitch = s.scene === "india" ? 10 : 11;
+  const maxDetailLines = Math.max(1, Math.floor((y + h - 16 - dy) / dPitch));
+  const dLines = wrapText(SANS, s.detail, dScale, w - 8).slice(0, maxDetailLines);
+  dLines.forEach((ln, i) => drawText(SANS, x + 4, dy + i * dPitch, ln, dScale, INK));
+  sourceRow(x + 1, y + h - 15, w - 2, s);
 }
-function sourceRow(x: number, yBase: number, t: Tile) {
-  const label = "SOURCE: " + t.source;
-  drawText(SANS, label, x, yBase, 7.5, MUTED, { spacing: 0.4 });
-  let cx = x + textWidth(SANS, label, 7.5, 0.4) + 8;
-  cx += chip(cx, yBase - 9.5, t.chip) + 6;
-  if (t.dayTag) dayTag(cx, yBase - 9.5, t.dayTag);
+
+// ------------------------------------------------------------- map
+function drawMap(x: number, y: number, w: number, h: number) {
+  const cols = 78;
+  const rows = 35;
+  const cw = w / cols;
+  const ch = h / rows;
+  const dotC = mix(INK, PAPER, 0.34);
+  for (let r = 0; r < rows; r++)
+    for (let c = 0; c < cols; c++) {
+      const lon = -170 + ((c + 0.5) * 360) / cols;
+      const lat = 80 - ((r + 0.5) * 160) / rows;
+      if (isLand(lon, lat)) circle(x + (c + 0.5) * cw, y + (r + 0.5) * ch, 2, dotC);
+    }
+  const px = (lon: number) => x + ((lon + 170) / 360) * w;
+  const py = (lat: number) => y + ((80 - lat) / 160) * h;
+  for (const [lon, lat] of ALSO_DOTS) circle(px(lon), py(lat), 1.9, mix(INK, PAPER, 0.42));
+  for (const [n, lon, lat, dx, dy] of PINS) {
+    const rc = REGION_COLORS[TILES[n - 1].region];
+    circle(px(lon), py(lat), 3.4, WHITE);
+    circle(px(lon), py(lat), 2.1, rc);
+    const bx = px(lon) + dx;
+    const by = py(lat) + dy;
+    circle(bx, by, 8, WHITE);
+    ring(bx, by, 8, 1.8, rc);
+    const label = String(n);
+    const tw = textWidth(SANS, label, 1, 0);
+    drawText(SANS, bx - tw / 2, by - 5.5, label, 1, INK, { bold: true });
+  }
 }
-function kicker(x: number, yBase: number, t: Tile, cap = 8) {
-  drawText(SANS, t.n + " · " + t.kicker, x, yBase, cap, REGION_COLORS[t.region], { bold: true, spacing: 0.4 });
-}
-function tier2Tile(x: number, y: number, t: Tile) {
-  const w = 236, h = 132;
-  SCENES[t.scene](x, y, w, 46);
-  kicker(x, y + 59, t, 7.6);
-  // fixed slots: two headline lines, two detail lines, source row pinned
-  // to the bottom of the tile so nothing can ever collide.
-  const heads = wrapText(SERIF, t.head, 11.5, w - 2);
-  heads.slice(0, 2).forEach((ln, j) => drawText(SERIF, ln, x, y + 75 + j * 14.5, 11.5, INK));
-  const dets = wrapText(SANS, t.detail, 8.3, w - 2);
-  dets.slice(0, 2).forEach((ln, j) => drawText(SANS, ln, x, y + 103 + j * 10.8, 8.3, INKD));
-  sourceRow(x, y + h - 4, t);
+
+// ------------------------------------------------------------- page
+const MX = 24;
+const CW = 976; // content width
+function rule(y: number, hgt: number, c: RGB = INK) {
+  rect(MX, y, CW, hgt, c);
 }
 function compose() {
-  // ---- masthead
-  drawText(SANS, "THE WORLD IN ONE DAY", MX, 24, 11, CRIMSON, { bold: true, spacing: 1.2 });
-  drawTextR(SANS, "44 STORIES · 10 REGIONS · 20 SOURCES", MX + CW, 24, 11, INK, { bold: true, spacing: 0.8 });
-  hline(MX, 31, CW, 2, INK); hline(MX, 35.5, CW, 0.8, INK);
-  drawTextC(SERIF, "Thursday 3 December 2026", MX + CW / 2, 90, 47, INK);
-  drawTextC(SERIF, "Kim heads home from Beijing, the UN charges war crimes in Lebanon, and Kyiv counts its dead again.", MX + CW / 2, 114, 13.5, INKD);
-  hline(MX, 122, CW, 0.8, RULE);
-  // ---- stats strip
-  const sy = 130;
-  rect(MX, sy, CW, 1, INK); rect(MX, sy + 37, CW, 1, INK); rect(MX, sy, 1, 38, INK); rect(MX + CW - 1, sy, 1, 38, INK);
-  drawText(SANS, "44 STORIES", MX + 14, sy + 25, 14, INK, { bold: true });
-  drawText(SANS, "10 REGIONS", MX + 168, sy + 25, 14, INK, { bold: true });
-  drawText(SANS, "20 SOURCES", MX + 322, sy + 25, 14, INK, { bold: true });
-  rect(MX + 154, sy + 6, 0.8, 26, RULE); rect(MX + 308, sy + 6, 0.8, 26, RULE); rect(MX + 462, sy + 6, 0.8, 26, RULE);
-  drawText(SANS, "E. ASIA 2 · MIDDLE EAST 8 · EUROPE 9 · N. AMERICA 7 · S. ASIA 6 · S.E. ASIA 1", MX + 478, sy + 16, 7.8, INKD, { spacing: 0.3 });
-  drawText(SANS, "AFRICA 6 · OCEANIA 2 · S. AMERICA 1 · WORLD 2 — EVERY STORY DATED 3 DEC", MX + 478, sy + 29, 7.8, MUTED, { spacing: 0.3 });
-  // ---- timeline
+  // masthead
+  drawText(SANS, MX, 14, "THE WORLD IN ONE DAY", 2, CRIMSON, { bold: true, tracking: 3 });
+  drawText(SANS, MX, 17, "44 STORIES · 10 REGIONS · 20 SOURCES", 1.5, INK, {
+    bold: true,
+    align: "right",
+    width: CW,
+  });
+  rule(40, 1.2);
+  rule(43.5, 3);
+  const titleScale = fitScale(SERIF, "Thursday 3 December 2026", 4.5, CW);
+  drawText(SERIF, MX, 50, "Thursday 3 December 2026", titleScale, INK);
+  drawWrapped(
+    SERIF,
+    MX,
+    122,
+    "Kim heads home from Beijing, the UN charges war crimes in Lebanon, and Kyiv counts its dead again.",
+    1.5,
+    INK,
+    CW,
+    19,
+    { align: "center", width: CW }
+  );
+  rule(166, 2.4);
+  // stats strip — the day's big numbers folded in
+  const stats = ["44 STORIES", "10 REGIONS", "20 SOURCES", "363-166 INDIA VOTE", "419-4 HOUSE VOTE", "$96 BRENT", "224 BOAT TOLL"];
+  const bw = (CW - 6 * 6) / 7;
+  stats.forEach((t, i) => {
+    const bx = MX + i * (bw + 6);
+    rect(bx, 170, bw, 1, INK);
+    rect(bx, 193, bw, 1, INK);
+    rect(bx, 170, 1, 24, INK);
+    rect(bx + bw - 1, 170, 1, 24, INK);
+    drawText(SANS, bx, 176.5, t, 1, INK, { bold: true, align: "center", width: bw });
+  });
+  // timeline
   const tl: [string, string][] = [
-    ["OVERNIGHT", "Kim ends Beijing visit"], ["MORNING", "UN: war crimes in Lebanon"], ["MIDDAY", "Kyiv hit, 8 dead"],
-    ["AFTERNOON", "Epstein bill to Trump"], ["EVENING", "Estonia border shut"], ["TONIGHT", "Gukesh Game 8 today"],
+    ["OVERNIGHT", "Kim ends Beijing visit"],
+    ["MORNING", "UN: war crimes in Lebanon"],
+    ["MIDDAY", "Kyiv hit, 8 dead"],
+    ["AFTERNOON", "Epstein bill to Trump"],
+    ["EVENING", "Estonia border shut"],
+    ["TONIGHT", "Gukesh Game 8 today"],
   ];
-  const colW = CW / 6;
-  tl.forEach((it, i) => {
-    const x = MX + i * colW;
-    drawText(SANS, it[0], x, 186, 9, CRIMSON, { bold: true, spacing: 0.8 });
-    const lines = wrapText(SANS, it[1], 8.4, colW - 10);
-    lines.slice(0, 2).forEach((ln, j) => drawText(SANS, ln, x, 199 + j * 11, 8.4, INKD));
+  const tcw = CW / 6;
+  tl.forEach(([lab, item], i) => {
+    const tx = MX + i * tcw;
+    drawText(SANS, tx, 200, lab, 1.25, CRIMSON, { bold: true });
+    drawWrapped(SANS, tx, 215, item, 1.25, INK, tcw - 8, 11.5);
   });
-  hline(MX, 212, CW, 0.8, RULE);
-  // ---- tier 1
-  const t1 = TILES[0];
-  SCENES[t1.scene](MX, 218, 503, 148);
-  kicker(MX, 384, t1, 8.4);
-  drawText(SERIF, t1.head, MX, 412, 21, INK);
-  wrapText(SANS, t1.detail, 10, 503).slice(0, 3).forEach((ln, j) => drawText(SANS, ln, MX, 432 + j * 15, 10, INKD));
-  sourceRow(MX, 474, t1);
-  [TILES[1], TILES[2]].forEach((t, i) => {
-    const y = 218 + i * 134;
-    SCENES[t.scene](543, y, 165, 112);
-    const tx = 716;
-    kicker(tx, y + 13, t, 7.8);
-    let cy = y + 33;
-    for (const ln of wrapText(SERIF, t.head, 14.5, 278).slice(0, 2)) { drawText(SERIF, ln, tx, cy, 14.5, INK); cy += 18; }
-    wrapText(SANS, t.detail, 9, 278).slice(0, 3).forEach((ln, j) => drawText(SANS, ln, tx, cy + 4 + j * 12.5, 9, INKD));
-    sourceRow(543, y + 124, t);
-  });
-  // ---- tier 2
-  hline(MX, 486, CW, 2.6, INK); hline(MX, 490.5, CW, 0.8, INK);
-  for (let i = 0; i < 8; i++) {
-    const t = TILES[3 + i];
-    const x = MX + (i % 4) * 244, y = 496 + Math.floor(i / 4) * 140;
-    tier2Tile(x, y, t);
+  rule(244, 1);
+  // top row: 3 hero tiles
+  heroTile(MX, 250, 376, 200, TILES[0], 2);
+  heroTile(MX + 384, 250, 292, 200, TILES[1], 1.75);
+  heroTile(MX + 692, 250, 292, 200, TILES[2], 1.75);
+  rule(456, 1.6);
+  // second block: tiles 4-13, 5 columns x 2 rows
+  const tw = (CW - 4 * 8) / 5;
+  for (let i = 0; i < 10; i++) {
+    const col = i % 5;
+    const row = Math.floor(i / 5);
+    compactTile(MX + col * (tw + 8), 462 + row * 128, tw, 120, TILES[3 + i]);
   }
-  // ---- tier 3
-  hline(MX, 772, CW, 0.8, RULE);
-  drawText(SANS, "AND ALSO — THE REST OF THE DAY", MX, 790, 10.5, INK, { bold: true, spacing: 0.6 });
-  drawTextR(SANS, "STORIES 12-44", MX + 600, 790, 8, MUTED, { spacing: 0.6 });
-  ALSO.forEach((a, idx) => {
-    const col = idx < 17 ? 0 : 1;
-    const row = idx < 17 ? idx : idx - 17;
-    const x = MX + col * 300, yBase = 806 + row * 10.2;
-    circle(x + 2.5, yBase - 2.8, 2.4, REGION_COLORS[a.region]);
-    // auto-fit: shrink this line's type until the whole row fits its column
-    let cap = 7.8;
-    const rowW = (c: number) =>
-      textWidth(SANS, a.n + ".", c) + textWidth(SANS, " " + a.lead, c) +
-      textWidth(SANS, " — " + a.fact, c) + textWidth(SANS, " · " + a.source, c);
-    while (rowW(cap) > 282 && cap > 6.4) cap -= 0.2;
-    let cx = x + 9;
-    cx = drawText(SANS, a.n + ".", cx, yBase, cap, MUTED, { bold: true });
-    cx = drawText(SANS, " " + a.lead, cx, yBase, cap, INK, { bold: true });
-    cx = drawText(SANS, " — " + a.fact, cx, yBase, cap, INKD);
-    drawText(SANS, " · " + a.source, cx, yBase, cap, MUTED);
+  // tier 3: AND ALSO + map
+  drawText(SANS, MX, 712, "AND ALSO — THE REST OF THURSDAY", 1.5, INK, { bold: true });
+  drawText(SANS, 646, 712, "WHERE IT HAPPENED", 1.5, INK, { bold: true });
+  rule(730, 1);
+  const listTop = 738;
+  const colW = 296;
+  ALSO.forEach(([region, text], i) => {
+    const col = i < 16 ? 0 : 1;
+    const row = i % 16;
+    const ax = MX + col * (colW + 14);
+    const ay = listTop + row * 11;
+    const rc = REGION_COLORS[region];
+    circle(ax + 3, ay + 5, 2.6, rc);
+    const num = `${14 + i}.`;
+    const nw = drawText(SANS, ax + 10, ay, num, 1.25, INK, { bold: true, tracking: -1.25 });
+    const colon = text.indexOf(":");
+    const lead = colon >= 0 ? text.slice(0, colon + 1) : text;
+    const rest = colon >= 0 ? text.slice(colon + 1) : "";
+    const lw = drawText(SANS, ax + 10 + nw, ay, lead, 1.25, INK, { bold: true, tracking: -1.25 });
+    drawText(SANS, ax + 10 + nw + lw, ay, rest, 1.25, INK, { tracking: -1.25 });
   });
-  // right column: map + date check + key numbers
-  drawText(SANS, "WHERE IT HAPPENED", 636, 790, 8.5, INK, { bold: true, spacing: 0.6 });
-  drawTextR(SANS, "PINS 1-11 · DOTS 12-44", 996, 790, 7.5, MUTED, { spacing: 0.4 });
-  drawMap(636, 796, 360, 112);
-  const dy = 916;
-  rect(636, dy, 360, 1, CRIMSON); rect(636, dy + 41, 360, 1, CRIMSON); rect(636, dy, 1, 42, CRIMSON); rect(996 - 1, dy, 1, 42, CRIMSON);
-  const dcText = "DATE CHECK — NOT 3 DECEMBER: Alaska 7.5 quake — 29-30 Nov · Mexico 6.8 quake — 30 Nov · China space-weapon test — rep. 1 Dec · Kim arrives by train — 1 Dec · Buffett died Tue — 1 Dec · Caine died Tue — 1 Dec · Gukesh Game 7 — 2 Dec · Gaia DR4 — 2 Dec";
-  wrapText(SANS, dcText, 7.4, 348).slice(0, 4).forEach((ln, j) => drawText(SANS, ln, 642, dy + 12 + j * 9.6, 7.4, INKD));
-  drawText(SANS, "KEY NUMBERS", 636, 970, 8.5, CRIMSON, { bold: true, spacing: 0.5 });
-  drawText(SANS, " $96 OIL · 419-4 HOUSE · 363-166 DELHI · 224 AT SEA · €67BN", 636 + textWidth(SANS, "KEY NUMBERS", 8.5, 0.5), 970, 7.6, INK);
-  // ---- footer
-  hline(MX, 980, CW, 1, INK);
-  drawTextC(SANS, "Every story here happened, or was first reported, on Thursday 3 December 2026 — in any time zone. Sources are named on each story.", MX + CW / 2, 994, 8.3, INKD);
-  drawTextC(SANS, "HOW SURE: OFFICIAL = authority's word · CONFIRMED = 2+ major outlets · REPORTED = one outlet", MX + CW / 2, 1010, 8.3, MUTED);
+  drawMap(646, 738, 354, 160);
+  drawText(SANS, 646, 902, "Pins 1-13 · dots: stories 14-44", 1, INK, { align: "center", width: 354 });
+  // date check band
+  rule(920, 2, CRIMSON);
+  drawText(SANS, MX, 924, "DATE CHECK — THESE ARE NOT 3 DECEMBER", 1.25, CRIMSON, { bold: true });
+  DATECHECK.forEach((t, i) => {
+    const col = i < 4 ? 0 : 1;
+    const row = i % 4;
+    drawText(SANS, MX + col * 492, 942 + row * 10.5, t, 1.25, INK);
+  });
+  // footer
+  rule(990, 1);
+  drawText(SANS, MX, 993, "Every story here happened, or was first reported, on Thursday 3 December 2026 — in any time zone. Sources are named on each story.", 1, INK);
+  drawText(SANS, MX, 1005, "HOW SURE: OFFICIAL = authority's word · CONFIRMED = 2+ major outlets · REPORTED = one outlet", 1, INK);
+  console.log("entry bytes:", saveEntry());
 }
-function main() {
-  fillPaper();
-  compose();
-  const n = savePNG("/output/entry.png");
-  console.log("entry bytes", n);
-}
-main();
+compose();
